@@ -32,7 +32,9 @@ the server, and are only editing perovskite_game_api, --release may easily becom
   `apt-get install -y mesa-vulkan-drivers` (check with `vulkaninfo --summary`,
   from `vulkan-tools`; expect `llvmpipe`).
 - If the machine has a real GPU, it will be used automatically. If llvmpipe is necessary, force
-  lavapipe with `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json`.
+  lavapipe with `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json` (on some distros the file
+  is named `lvp_icd.x86_64.json`; when no hardware GPU is present, Mesa selects llvmpipe
+  automatically without setting `VK_ICD_FILENAMES`).
 
 ## Steps (for dev server)
 

@@ -1,7 +1,9 @@
 ---
 name: game_input_demo
-description: Ask the user to demonstrate in-game actions via the dev server when you need sample gameplay input, in-game builds, or other game input you cannot determine from code or prose text alone.
+description: Ask the user to demonstrate in-game actions via the dev server when you need sample gameplay input, in-game builds, or other game input you cannot determine from code or prose text alone. Only applies on interactive local development machines where the user can connect a game client to localhost:28275.
 ---
+
+> **Environment note:** This skill only applies on interactive local development machines where the user can connect their game client to `localhost:28275`. On remote/cloud VMs without port forwarding, skip this workflow.
 
 Use this skill when you are stuck because you need information that can only come from actually running the game — for example: a set of blocks/actions the user describes, the item name in a particular hotbar slot, the interaction target of a block they want to configure, or a sequence of actions to understand expected behavior.
 
@@ -98,7 +100,7 @@ Item name strings follow the pattern `{crate_name}:{category}/{item_name}`. Use 
 
 ## Step 3: Run the dev server
 
-From the workspace root (`C:\cuberef`; see the `dev_server` skill for scenarios):
+From the workspace root (see the `dev_server` skill for scenarios):
 
 ```
 cargo run --bin dev_server --features="default_game,server,test-support" -- --output dev_server_recording.txt
@@ -106,7 +108,7 @@ cargo run --bin dev_server --features="default_game,server,test-support" -- --ou
 
 This command **blocks** until the server shuts down. The server listens on port **28275**.
 
-The recording file will be created at `C:\cuberef\dev_server_recording.txt`. The absolute path is also printed to stdout at startup.
+The recording file will be created at `dev_server_recording.txt` in the workspace root. The absolute path is also printed to stdout at startup.
 
 ## Step 4: Give the user these instructions
 
@@ -123,7 +125,7 @@ Tips:
 
 ## Step 5: Read and parse the recording
 
-After the server exits, read `C:\cuberef\dev_server_recording.txt`.
+After the server exits, read `dev_server_recording.txt` in the workspace root.
 
 **File structure:**
 ```

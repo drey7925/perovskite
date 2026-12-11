@@ -17,15 +17,15 @@ Note: the `dev_server` binary (see the `dev_server` skill) also has this interfa
    cargo run -p perovskite_game_api --release --features=server,discord -- \
        --data-dir=/tmp/foo --enable_debug_interface --port=28273
    ```
-2. **Build the CLI once, then invoke the executable directly** (defaults to `grpc://localhost:28273`):
+2. **Build the CLI once, then invoke the executable directly** (defaults to `grpc://localhost:28273`; binary is `debug_client.exe` on Windows):
    ```
    cargo build -p perovskite_server --bin debug_client --release
-   cp target/release/debug_client.exe /path/to/stable/dir/debug_client.exe
+   cp target/release/debug_client /path/to/stable/dir/debug_client
 
-   /path/to/stable/dir/debug_client.exe find-block-defs '^default:dirt'
-   /path/to/stable/dir/debug_client.exe find-item-defs '.*'
-   /path/to/stable/dir/debug_client.exe last-events
-   /path/to/stable/dir/debug_client.exe set-working-coord -- -400 0 128
+   /path/to/stable/dir/debug_client find-block-defs '^default:dirt'
+   /path/to/stable/dir/debug_client find-item-defs '.*'
+   /path/to/stable/dir/debug_client last-events
+   /path/to/stable/dir/debug_client set-working-coord -- -400 0 128
    ```
    The `--` before the coordinates in `set-working-coord` is required whenever any of them is negative —
    without it, clap parses e.g. `-400` as an unrecognized flag rather than a positional argument.

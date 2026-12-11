@@ -15,12 +15,12 @@ perovskite_server/src/network_server/grpc_service.rs contains SERVER_MIN_PROTOCO
 
 When a client logs into a server, the highest protocol version shared between the client and the server is selected. The server knows this version (it's in `effective_protocol_version` in perovskite_server::src::network_server::client_context::SharedContext).
 
-In the network code in perovskite_core/src/network_server/client_context.rs, the server must use the `effective_protocol_version` to determine which protocol features to use when sending messages to the client. For example, if a new type of message is added in some protocol version,
+In the network code in perovskite_server/src/network_server/client_context.rs, the server must use the `effective_protocol_version` to determine which protocol features to use when sending messages to the client. For example, if a new type of message is added in some protocol version,
 servers should refrain from sending that message when the effective protocol version is too low.
 
 ## When removing support for an old protocol version:
 
-perovskite_core/src/network_server/client_context.rs: Logic that can only be triggered by old protocol versions below SERVER_MIN_PROTOCOL_VERSION should be removed, as it is effectively dead code. 
+perovskite_server/src/network_server/client_context.rs: Logic that can only be triggered by old protocol versions below SERVER_MIN_PROTOCOL_VERSION should be removed, as it is effectively dead code. 
 
 Logic that is unconditionally triggered by protocol versions >= SERVER_MIN_PROTOCOL_VERSION should be made unconditional.
 
@@ -35,7 +35,7 @@ In all cases, leave the `if context.effective_protocol_version != SERVER_MAX_PRO
 
 ## When adding support for a new protocol version:
 
-perovskite_core/src/network_server/client_context.rs: Any behavior that is specific to the new version should be guarded by checks against `effective_protocol_version`. Clients that do not support the new version should get behavior that depends on the type of feature:
+perovskite_server/src/network_server/client_context.rs: Any behavior that is specific to the new version should be guarded by checks against `effective_protocol_version`. Clients that do not support the new version should get behavior that depends on the type of feature:
 
 * New messages, fields, etc sent from server to client: Don't send them. Leave protobuf submessages as Optional, scalar values as their defaults.
 * New messages, fields, etc sent from client to server: Expect them to be missing. Either the feature triggered by these messages should be disabled, or a default value should be inferred.

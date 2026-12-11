@@ -1,3 +1,7 @@
+---
+name: circuit_blocks
+description: Adding circuit-aware blocks to the game (digital signals, bus messages, dual on/off blocks, and CircuitBlockCallbacks registration). Use alongside define_new_block and advanced_block_features when implementing circuit blocks.
+---
 
 This skill covers adding circuit-aware blocks to the game — blocks that send, receive, or respond
 to digital signals and bus messages. For basic BlockBuilder usage (appearance, drops, block groups,
