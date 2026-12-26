@@ -105,6 +105,7 @@ pub(crate) async fn connect_game(
     vk_ctx: Arc<VulkanContext>,
     progress: &mut watch::Sender<LoadingProgress>,
     cancel: CancellationToken,
+    insecure_no_auth: bool,
 ) -> Result<Arc<ClientState>> {
     progress.send_modify(|p| {
         p.begin(LoadingComponent::GrpcTransport, "Connecting to server...");
@@ -131,7 +132,15 @@ pub(crate) async fn connect_game(
     let AuthSuccess {
         protocol_version,
         tick: initial_tick,
-    } = do_auth_handshake(&tx_send, &mut stream, username, password, register).await?;
+    } = do_auth_handshake(
+        &tx_send,
+        &mut stream,
+        username,
+        password,
+        register,
+        insecure_no_auth,
+    )
+    .await?;
 
     let timekeeper = Arc::new(Timekeeper::new(initial_tick));
 
@@ -153,11 +162,13 @@ pub(crate) async fn connect_game(
         protocol_version
     );
 
+    let auth_label = if insecure_no_auth {
+        format!("no-auth v{protocol_version}")
+    } else {
+        format!("OPAQUE v{protocol_version}")
+    };
     progress.send_modify(|p| {
-        p.finish(
-            LoadingComponent::AuthHandshake,
-            Some(format!("OPAQUE v{protocol_version}")),
-        );
+        p.finish(LoadingComponent::AuthHandshake, Some(auth_label));
         p.begin(LoadingComponent::MediaCache, "Fetching media list...");
     });
     log::info!("Fetching media list...");
@@ -500,11 +511,65 @@ async fn do_auth_handshake(
     username: String,
     password: String,
     register: bool,
+    insecure_no_auth: bool,
 ) -> Result<AuthSuccess> {
-    if register {
+    if insecure_no_auth {
+        do_insecure_no_auth_handshake(tx, rx, username, register).await
+    } else if register {
         do_register_handshake(tx, rx, username, normalize_password(password)).await
     } else {
         do_login_handshake(tx, rx, username, normalize_password(password)).await
+    }
+}
+
+async fn do_insecure_no_auth_handshake(
+    tx: &mpsc::Sender<StreamToServer>,
+    rx: &mut Streaming<StreamToClient>,
+    username: String,
+    register: bool,
+) -> Result<AuthSuccess> {
+    log::warn!(
+        "Connecting with --insecure-no-auth for user {}; skipping OPAQUE authentication",
+        username
+    );
+    tx.send(StreamToServer {
+        sequence: 0,
+        client_tick: 0,
+        client_message: Some(ClientMessage::StartAuthentication(StartAuth {
+            username,
+            register,
+            opaque_request: Vec::new(),
+            min_protocol_version: MIN_PROTOCOL_VERSION,
+            max_protocol_version: MAX_PROTOCOL_VERSION,
+        })),
+        want_performance_metrics: false,
+    })
+    .await?;
+    match rx.message().await? {
+        Some(StreamToClient {
+            server_message: Some(ServerMessage::AuthSuccess(success)),
+            tick,
+            ..
+        }) => Ok(AuthSuccess {
+            protocol_version: success.effective_protocol_version,
+            tick,
+        }),
+        Some(StreamToClient {
+            server_message: Some(ServerMessage::ServerRegistrationResponse(_)),
+            ..
+        }) => bail!(
+            "Server requested OPAQUE registration; does the server have --insecure-no-auth enabled?"
+        ),
+        Some(StreamToClient {
+            server_message: Some(ServerMessage::ServerLoginResponse(_)),
+            ..
+        }) => {
+            bail!("Server requested OPAQUE login; does the server have --insecure-no-auth enabled?")
+        }
+        Some(x) => {
+            bail!("Server sent an unexpected message instead of confirming auth success: {x:?}")
+        }
+        None => bail!("Server disconnected before confirming auth success"),
     }
 }
 

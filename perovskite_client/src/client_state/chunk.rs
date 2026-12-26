@@ -1040,6 +1040,19 @@ impl ChunkManager {
         )
     }
 
+    pub(crate) fn extend_from_all_chunks(
+        &self,
+        dst: &mut Vec<(ChunkCoordinate, Arc<ClientChunk>)>,
+        pred: impl Fn(&ChunkCoordinate) -> bool,
+    ) {
+        dst.extend(
+            self.chunks
+                .iter()
+                .filter(|ref_item| pred(ref_item.key()))
+                .map(|x| (*x.key(), x.value().clone())),
+        )
+    }
+
     /// Returns (loaded chunks, renderable chunks). Renderable chunks are loaded chunks that have
     /// been meshed and contain something to draw.
     pub(crate) fn chunk_counts(&self) -> (usize, usize) {
@@ -1662,7 +1675,6 @@ pub(crate) mod minimap {
         blocks: Vec<BlockId>,
         heightmap: Vec<i32>,
         chunks: Vec<(ChunkCoordinate, Arc<ClientChunk>)>,
-        image: image::RgbaImage,
     }
     impl Default for MinimapScratchpad {
         fn default() -> Self {
@@ -1670,20 +1682,72 @@ pub(crate) mod minimap {
                 blocks: Vec::new(),
                 heightmap: Vec::new(),
                 chunks: Vec::new(),
-                image: image::RgbaImage::new(0, 0),
             }
         }
     }
 
+    const UNLOADED_COLOR: [u8; 4] = [20, 20, 28, 255];
+
+    fn lerp_rgb(a: (f32, f32, f32), b: (f32, f32, f32), t: f32) -> (f32, f32, f32) {
+        let t = t.clamp(0.0, 1.0);
+        (
+            a.0 + (b.0 - a.0) * t,
+            a.1 + (b.1 - a.1) * t,
+            a.2 + (b.2 - a.2) * t,
+        )
+    }
+
+    fn hypsometric_color(height: i32) -> (f32, f32, f32) {
+        const DEEP_OCEAN: (f32, f32, f32) = (16.0, 36.0, 92.0);
+        const SHALLOW: (f32, f32, f32) = (42.0, 118.0, 168.0);
+        const COAST: (f32, f32, f32) = (64.0, 152.0, 74.0);
+        const LOWLAND: (f32, f32, f32) = (136.0, 186.0, 84.0);
+        const UPLAND: (f32, f32, f32) = (214.0, 198.0, 108.0);
+        const MOUNTAIN: (f32, f32, f32) = (168.0, 112.0, 74.0);
+        const ALPINE: (f32, f32, f32) = (160.0, 160.0, 165.0);
+        const SNOW: (f32, f32, f32) = (242.0, 246.0, 250.0);
+
+        if height <= -40 {
+            DEEP_OCEAN
+        } else if height < 0 {
+            lerp_rgb(DEEP_OCEAN, SHALLOW, (height + 40) as f32 / 40.0)
+        } else if height < 25 {
+            lerp_rgb(COAST, LOWLAND, height as f32 / 25.0)
+        } else if height < 65 {
+            lerp_rgb(LOWLAND, UPLAND, (height - 25) as f32 / 40.0)
+        } else if height < 110 {
+            lerp_rgb(UPLAND, MOUNTAIN, (height - 65) as f32 / 45.0)
+        } else if height < 160 {
+            lerp_rgb(MOUNTAIN, ALPINE, (height - 110) as f32 / 50.0)
+        } else {
+            lerp_rgb(ALPINE, SNOW, (height - 160) as f32 / 50.0)
+        }
+    }
+
+    fn is_water_block(types: &ClientBlockTypeManager, id: BlockId) -> bool {
+        types
+            .get_blockdef(id)
+            .is_some_and(|def| def.short_name.contains("water"))
+    }
+
+    fn scale_rgb_to_rgba(rgb: (f32, f32, f32), factor: f32) -> image::Rgba<u8> {
+        image::Rgba([
+            (rgb.0 * factor).round().clamp(0.0, 255.0) as u8,
+            (rgb.1 * factor).round().clamp(0.0, 255.0) as u8,
+            (rgb.2 * factor).round().clamp(0.0, 255.0) as u8,
+            255,
+        ])
+    }
+
     impl Minimap {
-        pub(crate) fn build(
+        pub(crate) fn build_cpu_images(
             src: &ChunkManager,
             min_coord: (i32, i32),
             extent: (i32, i32),
             scratchpad: &mut MinimapScratchpad,
             types: &ClientBlockTypeManager,
-            vk_ctx: &VulkanContext,
-        ) -> Result<Minimap> {
+            include_all_loaded: bool,
+        ) -> (image::RgbaImage, image::RgbaImage) {
             let min_x_c = min_coord.0.div_euclid(CHUNK_SIZE_I32);
             let min_z_c = min_coord.1.div_euclid(CHUNK_SIZE_I32);
             let max_x_c = (min_coord.0 + extent.0).div_euclid(CHUNK_SIZE_I32);
@@ -1706,9 +1770,14 @@ pub(crate) mod minimap {
                 // _a priori_.
                 scratchpad.chunks.clear();
 
-                src.extend_from_renderable_chunks(&mut scratchpad.chunks, |c| {
+                let filter = |c: &ChunkCoordinate| {
                     (c.x >= min_x_c && c.x <= max_x_c) && (c.z >= min_z_c && c.z <= max_z_c)
-                });
+                };
+                if include_all_loaded {
+                    src.extend_from_all_chunks(&mut scratchpad.chunks, filter);
+                } else {
+                    src.extend_from_renderable_chunks(&mut scratchpad.chunks, filter);
+                }
 
                 // bitwise not, to sort by y descending without an overflow issue for i32::MIN
                 scratchpad
@@ -1726,8 +1795,6 @@ pub(crate) mod minimap {
                     let rel_x = chunk_x - min_x_c;
                     let rel_z = chunk_z - min_z_c;
 
-                    let start_idx_2d = (rel_x * CHUNK_SIZE_I32 * real_extent_z) as usize
-                        + (rel_z * CHUNK_SIZE_I32) as usize;
                     let mut local_occupancy = OcclusionField::zero();
 
                     for (coord, chunk) in column {
@@ -1738,10 +1805,12 @@ pub(crate) mod minimap {
                         let cd = chunk.chunk_data();
                         for i in 0..CHUNK_SIZE_I32 {
                             for j in 0..CHUNK_SIZE_I32 {
-                                let dst_idx = start_idx_2d + (i * real_extent_z + j) as usize;
                                 if local_occupancy.get(i as usize, j as usize) {
                                     continue;
                                 }
+                                let dst_idx = ((rel_z * CHUNK_SIZE_I32 + j) * real_extent_x
+                                    + (rel_x * CHUNK_SIZE_I32 + i))
+                                    as usize;
                                 let src_start = (i, 0, j).as_padded_index();
                                 let src_end = src_start + CHUNK_SIZE;
 
@@ -1764,59 +1833,147 @@ pub(crate) mod minimap {
                 scratchpad.chunks.clear();
             }
 
-            {
-                let _span = tracy_client::span!("minimap_build_pixels");
-                Self::maybe_resize_image(&mut scratchpad.image, real_extent_x, real_extent_z);
-                for (i, pixel) in scratchpad.image.pixels_mut().enumerate() {
-                    let argb = types.lod_color_argb(scratchpad.blocks[i]).top_argb;
-                    let mut r = (argb >> 16) & 0xff;
-                    let mut g = (argb >> 8) & 0xff;
-                    let mut b = (argb >> 0) & 0xff;
+            let _span = tracy_client::span!("minimap_build_pixels");
+            let w = real_extent_x as usize;
+            let h = real_extent_z as usize;
+            let mut terrain_image =
+                image::RgbaImage::new(real_extent_x as u32, real_extent_z as u32);
+            let mut heightmap_image =
+                image::RgbaImage::new(real_extent_x as u32, real_extent_z as u32);
 
-                    let height = scratchpad.heightmap[i];
+            let sample = |nx: isize, nz: isize| -> i32 {
+                if nx >= 0 && nx < w as isize && nz >= 0 && nz < h as isize {
+                    scratchpad.heightmap[nz as usize * w + nx as usize]
+                } else {
+                    i32::MIN
+                }
+            };
 
-                    if [1, real_extent_z as usize, 1 + real_extent_z as usize]
-                        .iter()
-                        .flat_map(|&delta| i.checked_sub(delta))
-                        .map(|i2| scratchpad.heightmap[i2])
-                        .any(|neighbor_height| neighbor_height > height)
-                    {
-                        r = r * 7 / 8;
-                        g = g * 7 / 8;
-                        b = b * 7 / 8;
+            // Light direction toward NW sun (~45 deg elevation).
+            const LX: f32 = -0.5;
+            const LY: f32 = 0.707_106_77;
+            const LZ: f32 = -0.5;
+
+            let mut last_block_id = BlockId::AIR;
+            let mut last_is_water = false;
+
+            for z in 0..h {
+                for x in 0..w {
+                    let idx = z * w + x;
+                    let height = scratchpad.heightmap[idx];
+                    if height == i32::MIN {
+                        terrain_image.put_pixel(x as u32, z as u32, image::Rgba(UNLOADED_COLOR));
+                        heightmap_image.put_pixel(x as u32, z as u32, image::Rgba(UNLOADED_COLOR));
+                        continue;
                     }
 
-                    // We don't have a way to actually use the alpha to blend with at the moment;
-                    // just use 255
-                    pixel.0 = [r as u8, g as u8, b as u8, 255];
+                    let h_w = sample(x as isize - 1, z as isize);
+                    let h_e = sample(x as isize + 1, z as isize);
+                    let h_n = sample(x as isize, z as isize - 1);
+                    let h_s = sample(x as isize, z as isize + 1);
+
+                    let mut dx_sum = 0.0f32;
+                    let mut dx_span = 0.0f32;
+                    if h_w != i32::MIN {
+                        dx_sum += (height - h_w) as f32;
+                        dx_span += 1.0;
+                    }
+                    if h_e != i32::MIN {
+                        dx_sum += (h_e - height) as f32;
+                        dx_span += 1.0;
+                    }
+                    let dz_dx = if dx_span > 0.0 { dx_sum / dx_span } else { 0.0 };
+
+                    let mut dz_sum = 0.0f32;
+                    let mut dz_span = 0.0f32;
+                    if h_n != i32::MIN {
+                        dz_sum += (height - h_n) as f32;
+                        dz_span += 1.0;
+                    }
+                    if h_s != i32::MIN {
+                        dz_sum += (h_s - height) as f32;
+                        dz_span += 1.0;
+                    }
+                    let dz_dz = if dz_span > 0.0 { dz_sum / dz_span } else { 0.0 };
+
+                    let inv_len = (dz_dx * dz_dx + 1.0 + dz_dz * dz_dz).sqrt().recip();
+                    let ndotl = ((-dz_dx * LX + LY - dz_dz * LZ) * inv_len).clamp(0.0, 1.0);
+                    let shade = (0.50 + 0.50 * (ndotl / LY)).clamp(0.50, 1.25);
+
+                    let has_lower_neighbor = [h_w, h_e, h_n, h_s]
+                        .into_iter()
+                        .any(|nh| nh != i32::MIN && nh < height);
+                    let contour = if height.rem_euclid(16) == 0 && has_lower_neighbor {
+                        0.88
+                    } else {
+                        1.0
+                    };
+
+                    let block_id = scratchpad.blocks[idx];
+                    if block_id != last_block_id {
+                        last_block_id = block_id;
+                        last_is_water = is_water_block(types, block_id);
+                    }
+                    let bathy = if height < 0 {
+                        1.0 - ((-height) as f32 / 96.0).clamp(0.0, 0.35)
+                    } else if last_is_water {
+                        0.94
+                    } else {
+                        1.0
+                    };
+
+                    let argb = types.lod_color_argb(block_id).top_argb;
+                    let terrain_rgb = (
+                        ((argb >> 16) & 0xff) as f32,
+                        ((argb >> 8) & 0xff) as f32,
+                        (argb & 0xff) as f32,
+                    );
+                    terrain_image.put_pixel(
+                        x as u32,
+                        z as u32,
+                        scale_rgb_to_rgba(terrain_rgb, shade * contour * bathy),
+                    );
+
+                    let height_rgb = hypsometric_color(height);
+                    heightmap_image.put_pixel(
+                        x as u32,
+                        z as u32,
+                        scale_rgb_to_rgba(height_rgb, shade * contour),
+                    );
                 }
             }
 
-            {
-                let _span = tracy_client::span!("minimap_xfer");
-                let t2d = Texture2DHolder::from_image(
-                    vk_ctx,
-                    &scratchpad.image,
-                    Format::R8G8B8A8_SRGB,
-                    SamplerCreateInfo {
-                        mag_filter: Filter::Nearest,
-                        min_filter: Filter::Linear,
-                        ..Default::default()
-                    },
-                    None,
-                )?;
-                Ok(Minimap {
-                    texture: Arc::new(TexWithCachedDescriptorSet::new(t2d)),
-                    min_coord,
-                    scale: 1.0,
-                })
-            }
+            (terrain_image, heightmap_image)
         }
 
-        fn maybe_resize_image(image: &mut image::RgbaImage, w: i32, h: i32) {
-            if w != image.width() as i32 || h != image.height() as i32 {
-                *image = image::RgbaImage::new(w as u32, h as u32);
-            }
+        pub(crate) fn build(
+            src: &ChunkManager,
+            min_coord: (i32, i32),
+            extent: (i32, i32),
+            scratchpad: &mut MinimapScratchpad,
+            types: &ClientBlockTypeManager,
+            vk_ctx: &VulkanContext,
+        ) -> Result<Minimap> {
+            let (terrain_image, _heightmap_image) =
+                Self::build_cpu_images(src, min_coord, extent, scratchpad, types, false);
+
+            let _span = tracy_client::span!("minimap_xfer");
+            let t2d = Texture2DHolder::from_image(
+                vk_ctx,
+                &terrain_image,
+                Format::R8G8B8A8_SRGB,
+                SamplerCreateInfo {
+                    mag_filter: Filter::Nearest,
+                    min_filter: Filter::Linear,
+                    ..Default::default()
+                },
+                None,
+            )?;
+            Ok(Minimap {
+                texture: Arc::new(TexWithCachedDescriptorSet::new(t2d)),
+                min_coord,
+                scale: 1.0,
+            })
         }
     }
 

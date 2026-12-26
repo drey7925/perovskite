@@ -147,6 +147,7 @@ fn make_loom_map<L: SyncBackend>(
             rocksdb_num_fds: 32,
             num_map_prefetchers: 1,
             enable_debug_interface: false,
+            insecure_no_auth: false,
         },
         BackgroundTaskMode::DisabledTestonly,
     )

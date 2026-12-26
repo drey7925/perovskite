@@ -98,6 +98,11 @@ pub struct ServerArgs {
     /// for debugging and development only. In the future it will allow mutations in the game world.
     #[arg(long, default_value_t = false)]
     pub enable_debug_interface: bool,
+
+    /// Insecure development/testing option: allow clients that send an empty `opaque_request`
+    /// to skip OPAQUE authentication. Do not enable on untrusted networks.
+    #[arg(long, default_value_t = false)]
+    pub insecure_no_auth: bool,
 }
 
 impl ServerArgs {
@@ -115,6 +120,7 @@ impl ServerArgs {
             rocksdb_num_fds: 32,
             num_map_prefetchers: 8,
             enable_debug_interface: false,
+            insecure_no_auth: false,
         }
     }
 }
@@ -521,6 +527,10 @@ impl ServerBuilder {
         self.force_seed = force_seed
     }
 
+    pub fn set_insecure_no_auth(&mut self, val: bool) {
+        self.args.insecure_no_auth = val;
+    }
+
     #[cfg(all(feature = "real-server", feature = "db_failure_injection"))]
     fn make_rocksdb_backend(
         db_dir: PathBuf,
@@ -716,6 +726,7 @@ pub fn tempdir_args() -> (ServerArgs, PathBuf) {
             rocksdb_point_lookup_cache_mib: 128,
             num_map_prefetchers: 8,
             enable_debug_interface: true,
+            insecure_no_auth: false,
         },
         data_dir,
     )

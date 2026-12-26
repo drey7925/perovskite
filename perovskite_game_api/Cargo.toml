@@ -164,3 +164,8 @@ path = "src/bin/summarize_textures.rs"
 [[bin]]
 name = "dump_blocks"
 path = "src/bin/dump_blocks.rs"
+
+[[bin]]
+name = "mapgen_preview"
+path = "src/bin/mapgen_preview.rs"
+required-features = ["default_game", "test-support"]

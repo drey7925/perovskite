@@ -9,6 +9,8 @@ pub struct DefaultGameSettings {
     pub super_users: Vec<String>,
     pub spawn_location: (f64, f64, f64),
     pub enable_test_snow_timer: bool,
+    /// Use the experimental AI-authored mapgen from `perovskite_ai_mapgen` instead of the default handwritten mapgen.
+    pub use_ai_mapgen: bool,
 }
 
 pub const FILENAME: &str = "settings.ron";
@@ -21,6 +23,7 @@ impl Default for DefaultGameSettings {
             // todo ask the mapgen?
             spawn_location: (5.0, 100.0, 5.0),
             enable_test_snow_timer: false,
+            use_ai_mapgen: false,
         }
     }
 }

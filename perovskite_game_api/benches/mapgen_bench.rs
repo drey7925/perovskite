@@ -48,7 +48,7 @@ fn chunk_benchmarks(c: &mut Criterion) {
     })
     .unwrap();
 
-    std::fs::remove_dir_all(work_dir).unwrap();
+    let _ = std::fs::remove_dir_all(work_dir);
 }
 
 criterion_group!(benches, chunk_benchmarks);

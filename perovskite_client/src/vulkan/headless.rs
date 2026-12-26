@@ -33,9 +33,10 @@ use tokio_util::sync::CancellationToken;
 use vulkano::sync::GpuFuture;
 use winit::dpi::PhysicalSize;
 
-use super::game_renderer::{connect_impl, make_active_game, FrameCommandBuffers};
+use super::game_renderer::{connect_impl_with_options, make_active_game, FrameCommandBuffers};
 use super::VulkanWindow;
-use crate::client_state::settings::GameSettings;
+use crate::client_state::chunk::minimap::{Minimap, MinimapScratchpad};
+use crate::client_state::settings::{GameSettings, Supersampling};
 use crate::loading_diagram::LoadingProgress;
 use crate::main_menu::InputCapture;
 
@@ -298,12 +299,14 @@ pub fn render_headless_menu(_request: HeadlessMenuRequest) -> Result<()> {
 }
 
 pub struct HeadlessRenderRequest {
-    /// Server address, e.g. `grpc://localhost:28273`
+    /// Server address, e.g. `grpc://localhost:28275`
     pub server: String,
     pub username: String,
     pub password: String,
     /// Register a new account rather than logging into an existing one
     pub register: bool,
+    /// Connect using insecure no-auth mode (for trusted local/dev servers)
+    pub insecure_no_auth: bool,
 
     /// Camera (eye) position in world coordinates
     pub position: Vector3<f64>,
@@ -314,7 +317,12 @@ pub struct HeadlessRenderRequest {
 
     pub width: u32,
     pub height: u32,
-    pub output: PathBuf,
+    pub output: Option<PathBuf>,
+    pub minimap_out: Option<PathBuf>,
+    pub heightmap_out: Option<PathBuf>,
+    pub minimap_size: i32,
+    pub skip_3d_render: bool,
+    pub fast_render: bool,
 
     /// Chunk loading is considered done once every chunk within `near_radius` of the camera has
     /// arrived, and after that the number of renderable (i.e. meshed, non-empty) chunks has not
@@ -354,6 +362,19 @@ pub fn render_headless(request: HeadlessRenderRequest) -> Result<()> {
     if let Some(render_distance) = request.render_distance {
         settings.render.render_distance = render_distance;
     }
+    if request.fast_render {
+        settings.render.supersampling = Supersampling::None;
+        settings.render.hdr = false;
+        settings.render.bloom_strength = 0.0;
+        settings.render.lens_flare_strength = 0.0;
+        settings.render.blur_steps = 0;
+        settings.render.raytracing = false;
+        settings.render.force_primary_rt = false;
+        settings.render.on_demand_raytracing = false;
+    }
+    if !request.skip_3d_render && request.output.is_none() {
+        bail!("--out is required unless --skip-3d-render is set");
+    }
     let settings = Arc::new(ArcSwap::new(Arc::new(settings)));
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -366,7 +387,7 @@ pub fn render_headless(request: HeadlessRenderRequest) -> Result<()> {
     let cancellation = CancellationToken::new();
     let (progress_tx, mut progress_rx) =
         watch::channel(LoadingProgress::new(request.server.clone()));
-    let connection = rt.spawn(connect_impl(
+    let connection = rt.spawn(connect_impl_with_options(
         vk_wnd.clone_context(),
         settings.clone(),
         request.server.clone(),
@@ -375,6 +396,7 @@ pub fn render_headless(request: HeadlessRenderRequest) -> Result<()> {
         request.register,
         progress_tx,
         cancellation.clone(),
+        request.insecure_no_auth,
     ));
     rt.spawn(async move {
         while progress_rx.changed().await.is_ok() {
@@ -409,40 +431,76 @@ pub fn render_headless(request: HeadlessRenderRequest) -> Result<()> {
         request.max_wait,
     )?;
 
-    let size = PhysicalSize::new(request.width, request.height);
-    let framebuffer = &vk_wnd.framebuffers[0];
-    let mut input_capture = InputCapture::NotCapturing;
-    for i in 0..=request.warmup_frames {
-        let FrameCommandBuffers {
-            primary, prework, ..
-        } = game
-            .build_command_buffers(size, &vk_wnd, framebuffer, &mut input_capture)
-            .with_context(|| format!("Failed to build command buffers for frame {i}"))?;
-        let mut future = vulkano::sync::now(vk_wnd.vk_device.clone()).boxed();
-        if let Some(prework) = prework {
-            future = future
-                .then_execute(vk_wnd.graphics_queue.clone(), prework)?
-                .boxed();
+    if request.minimap_out.is_some() || request.heightmap_out.is_some() {
+        anyhow::ensure!(request.minimap_size > 0, "--minimap-size must be positive");
+        let half = request.minimap_size / 2;
+        let min_coord = (
+            request.position.x.floor() as i32 - half,
+            request.position.z.floor() as i32 - half,
+        );
+        let mut scratchpad = MinimapScratchpad::default();
+        let (terrain_image, heightmap_image) = Minimap::build_cpu_images(
+            &client_state.chunks,
+            min_coord,
+            (request.minimap_size, request.minimap_size),
+            &mut scratchpad,
+            &client_state.block_types,
+            true,
+        );
+        if let Some(path) = &request.minimap_out {
+            terrain_image
+                .save(path)
+                .with_context(|| format!("Failed to write {}", path.display()))?;
+            log::info!("Wrote minimap {}", path.display());
         }
-        future
-            .then_execute(vk_wnd.graphics_queue.clone(), primary)?
-            .then_signal_fence_and_flush()?
-            .wait(None)?;
-    }
-    if let Some(err) = client_state.pending_error.lock().take() {
-        return Err(err.context("Client failed while rendering"));
+        if let Some(path) = &request.heightmap_out {
+            heightmap_image
+                .save(path)
+                .with_context(|| format!("Failed to write {}", path.display()))?;
+            log::info!("Wrote heightmap {}", path.display());
+        }
     }
 
-    let mut image = vk_wnd.read_back_target(0)?;
-    // The output image may have garbage alpha (e.g. from the sky or UI blending); a screenshot
-    // should be opaque.
-    for pixel in image.pixels_mut() {
-        pixel.0[3] = 255;
+    if !request.skip_3d_render {
+        let output = request
+            .output
+            .as_ref()
+            .context("--out is required unless --skip-3d-render is set")?;
+        let size = PhysicalSize::new(request.width, request.height);
+        let framebuffer = &vk_wnd.framebuffers[0];
+        let mut input_capture = InputCapture::NotCapturing;
+        for i in 0..=request.warmup_frames {
+            let FrameCommandBuffers {
+                primary, prework, ..
+            } = game
+                .build_command_buffers(size, &vk_wnd, framebuffer, &mut input_capture)
+                .with_context(|| format!("Failed to build command buffers for frame {i}"))?;
+            let mut future = vulkano::sync::now(vk_wnd.vk_device.clone()).boxed();
+            if let Some(prework) = prework {
+                future = future
+                    .then_execute(vk_wnd.graphics_queue.clone(), prework)?
+                    .boxed();
+            }
+            future
+                .then_execute(vk_wnd.graphics_queue.clone(), primary)?
+                .then_signal_fence_and_flush()?
+                .wait(None)?;
+        }
+        if let Some(err) = client_state.pending_error.lock().take() {
+            return Err(err.context("Client failed while rendering"));
+        }
+
+        let mut image = vk_wnd.read_back_target(0)?;
+        // The output image may have garbage alpha (e.g. from the sky or UI blending); a screenshot
+        // should be opaque.
+        for pixel in image.pixels_mut() {
+            pixel.0[3] = 255;
+        }
+        image
+            .save(output)
+            .with_context(|| format!("Failed to write {}", output.display()))?;
+        log::info!("Wrote {}", output.display());
     }
-    image
-        .save(&request.output)
-        .with_context(|| format!("Failed to write {}", request.output.display()))?;
-    log::info!("Wrote {}", request.output.display());
 
     drop(game);
     client_state.shutdown.cancel();

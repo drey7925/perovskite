@@ -7,6 +7,9 @@
 // Pass --scenario <name> to pick a different world:
 //   default_mapgen - the default game with its real, pre-configured terrain mapgen
 //   stations_fork  - the fork station test scene
+//
+// Pass --seed <u32> to force the mapgen seed.
+// Pass --insecure-no-auth to allow clients with an empty opaque_request to skip authentication.
 
 use std::{
     io::{BufWriter, Write},
@@ -297,17 +300,16 @@ impl ChatCommandHandler for SaveTemplateCommand {
     }
 }
 
-fn parse_output_filename() -> String {
-    let args: Vec<String> = std::env::args().collect();
-    let mut i = 1;
-    while i < args.len() {
-        if args[i] == "--output" && i + 1 < args.len() {
-            return args[i + 1].clone();
-        }
-        i += 1;
-    }
-    format!("recording_{}.txt", Local::now().format("%Y%m%d_%H%M%S"))
-}
+const USAGE: &str = "\
+Usage: dev_server [OPTIONS]
+
+Options:
+  --output <filename>   Recording output filename (default: recording_<timestamp>.txt)
+  --scenario <name>     World scenario: default_mapgen, stations_fork (default: flat dirt)
+  --seed <u32>          Force the mapgen seed (default: random)
+  --insecure-no-auth    Allow clients with empty opaque_request to skip authentication
+  -h, --help            Print this help message and exit
+";
 
 /// Recognized `--scenario` values; `None` means "use the default flat-dirt world".
 #[derive(Debug, Clone, Copy)]
@@ -317,22 +319,72 @@ enum Scenario {
     StationsFork,
 }
 
-fn parse_scenario() -> Result<Option<Scenario>> {
+struct DevServerArgs {
+    output_filename: String,
+    scenario: Option<Scenario>,
+    seed: Option<u32>,
+    insecure_no_auth: bool,
+}
+
+fn parse_args() -> Result<DevServerArgs> {
     let args: Vec<String> = std::env::args().collect();
+    let mut output_filename = None;
+    let mut scenario = None;
+    let mut seed = None;
+    let mut insecure_no_auth = false;
     let mut i = 1;
     while i < args.len() {
-        if args[i] == "--scenario" && i + 1 < args.len() {
-            return match args[i + 1].as_str() {
-                "default_mapgen" => Ok(Some(Scenario::DefaultMapgen)),
-                "stations_fork" => Ok(Some(Scenario::StationsFork)),
-                other => {
-                    bail!("Unknown --scenario {other:?}; supported: default_mapgen, stations_fork")
-                }
-            };
+        match args[i].as_str() {
+            "--output" => {
+                let value = args
+                    .get(i + 1)
+                    .with_context(|| format!("Missing value for --output\n{USAGE}"))?;
+                output_filename = Some(value.clone());
+                i += 2;
+            }
+            "--scenario" => {
+                let value = args
+                    .get(i + 1)
+                    .with_context(|| format!("Missing value for --scenario\n{USAGE}"))?;
+                scenario = Some(match value.as_str() {
+                    "default_mapgen" => Scenario::DefaultMapgen,
+                    "stations_fork" => Scenario::StationsFork,
+                    other => {
+                        bail!("Unknown --scenario {other:?}; supported: default_mapgen, stations_fork\n{USAGE}")
+                    }
+                });
+                i += 2;
+            }
+            "--seed" => {
+                let value = args
+                    .get(i + 1)
+                    .with_context(|| format!("Missing value for --seed\n{USAGE}"))?;
+                let parsed: u32 = value
+                    .parse()
+                    .with_context(|| format!("Invalid --seed {value:?}: expected u32\n{USAGE}"))?;
+                seed = Some(parsed);
+                i += 2;
+            }
+            "--insecure-no-auth" => {
+                insecure_no_auth = true;
+                i += 1;
+            }
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                std::process::exit(0);
+            }
+            other => {
+                bail!("Unknown argument {other:?}\n{USAGE}");
+            }
         }
-        i += 1;
     }
-    Ok(None)
+    Ok(DevServerArgs {
+        output_filename: output_filename
+            .unwrap_or_else(|| format!("recording_{}.txt", Local::now().format("%Y%m%d_%H%M%S"))),
+        scenario,
+        seed,
+        insecure_no_auth,
+    })
 }
 
 fn main() -> Result<()> {
@@ -346,8 +398,9 @@ fn main() -> Result<()> {
         )
         .init();
 
-    let output_filename = parse_output_filename();
-    let scenario = parse_scenario()?;
+    let args = parse_args()?;
+    let output_filename = args.output_filename;
+    let scenario = args.scenario;
 
     let (mut game, temp_dir) = GameBuilder::testonly_in_memory(Some(28275))?;
     match scenario {
@@ -390,6 +443,16 @@ fn main() -> Result<()> {
     game.unstable_server_builder_mut()
         .game_behaviors_mut()
         .ambient_permissions = ALL_PERMISSIONS.map(Into::into).into_iter().collect();
+
+    if let Some(seed) = args.seed {
+        tracing::info!("Forcing mapgen seed to {seed}");
+        game.force_seed(Some(seed));
+    }
+    if args.insecure_no_auth {
+        tracing::warn!("Starting dev server with --insecure-no-auth");
+        game.unstable_server_builder_mut()
+            .set_insecure_no_auth(true);
+    }
 
     // ==================== CONTENT SETUP ====================
     // Modify this section to configure initial world state for a specific demo session.

@@ -1417,7 +1417,31 @@ pub(crate) struct ConnectionSettings {
     pub(crate) cancellation: CancellationToken,
 }
 
-pub(super) async fn connect_impl(
+pub(crate) async fn connect_impl(
+    ctx: Arc<VulkanContext>,
+    settings: Arc<ArcSwap<GameSettings>>,
+    server_addr: String,
+    username: String,
+    password: String,
+    register: bool,
+    progress: watch::Sender<LoadingProgress>,
+    cancel: CancellationToken,
+) -> Result<Option<Arc<ClientState>>> {
+    connect_impl_with_options(
+        ctx,
+        settings,
+        server_addr,
+        username,
+        password,
+        register,
+        progress,
+        cancel,
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn connect_impl_with_options(
     ctx: Arc<VulkanContext>,
     settings: Arc<ArcSwap<GameSettings>>,
     server_addr: String,
@@ -1426,6 +1450,7 @@ pub(super) async fn connect_impl(
     register: bool,
     mut progress: watch::Sender<LoadingProgress>,
     cancel: CancellationToken,
+    insecure_no_auth: bool,
 ) -> Result<Option<Arc<ClientState>>> {
     let addr_for_status = server_addr.clone();
     progress.send_modify(|p| {
@@ -1442,6 +1467,7 @@ pub(super) async fn connect_impl(
             ctx,
             &mut progress,
             cancel.clone(),
+            insecure_no_auth,
         ))
         .await;
     match connect_outcome {

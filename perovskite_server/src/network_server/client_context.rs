@@ -982,6 +982,7 @@ impl MapChunkSender {
             .clamp(FORCE_LOAD_DISTANCE, update.client_requested_render_distance);
 
         let mut sent_chunks = 0;
+        let mut last_unchanged_key: Option<([u64; 3], i32)> = None;
         for (i, (dx, dy, dz, force)) in llsc_before
             .iter()
             .map(|&(x, y, z)| (x, y, z, false))
@@ -1017,13 +1018,41 @@ impl MapChunkSender {
                 && distance > FORCE_LOAD_DISTANCE
                 && Instant::now() > load_deadline
             {
-                trace.log("player pos changed, past FLD");
-                // If we already have a new position update, restart the process with the new position
-                tracing::event!(
-                    tracing::Level::TRACE,
-                    "Got a new position update, restarting the load process"
+                let next = *self.player_position.borrow();
+                let next_key = (
+                    [
+                        next.kinematics.position.x.to_bits(),
+                        next.kinematics.position.y.to_bits(),
+                        next.kinematics.position.z.to_bits(),
+                    ],
+                    next.client_requested_render_distance,
                 );
-                break;
+                if last_unchanged_key != Some(next_key) {
+                    let next_true_chunk = BlockCoordinate::try_from(next.kinematics.position)
+                        .ok()
+                        .map(|c| c.chunk());
+                    let next_prefetch_chunk = next_true_chunk.map(|true_c| {
+                        self.context
+                            .get_position_override()
+                            .and_then(|p| BlockCoordinate::try_from(p).ok())
+                            .map(|c| c.chunk())
+                            .unwrap_or(true_c)
+                    });
+                    if next_true_chunk != Some(true_player_chunk)
+                        || next_prefetch_chunk != Some(prefetch_player_chunk)
+                        || next.client_requested_render_distance
+                            != update.client_requested_render_distance
+                    {
+                        trace.log("player pos changed, past FLD");
+                        // If we already have a new position update, restart the process with the new position
+                        tracing::event!(
+                            tracing::Level::TRACE,
+                            "Got a new position update, restarting the load process"
+                        );
+                        break;
+                    }
+                    last_unchanged_key = Some(next_key);
+                }
             }
             let mut chunk_needs_reload = false;
             if coord.hash_u64() % (ACCESS_TIME_BUMP_SHARDS as u64) == (bump_index as u64)
@@ -1156,7 +1185,7 @@ impl MapChunkSender {
         let distance =
             UNLOAD_DISTANCE.clamp(FORCE_LOAD_DISTANCE * 3 / 2, client_distance_req * 3 / 2);
         let x_min = prefetch_player_chunk.x.min(true_player_chunk.x) - distance;
-        let x_max = prefetch_player_chunk.y.max(true_player_chunk.x) + distance;
+        let x_max = prefetch_player_chunk.x.max(true_player_chunk.x) + distance;
         let z_min = prefetch_player_chunk.z.min(true_player_chunk.z) - distance;
         let z_max = prefetch_player_chunk.z.max(true_player_chunk.z) + distance;
         let y_min = prefetch_player_chunk.y.min(true_player_chunk.y) - distance;
