@@ -72,6 +72,9 @@ struct Args {
     /// Register a new account instead of logging in
     #[arg(long)]
     register: bool,
+    /// Connect using insecure no-auth mode (for trusted local/dev servers)
+    #[arg(long)]
+    insecure_no_auth: bool,
 
     /// Camera (eye) position: X Y Z
     #[arg(long, num_args = 3, allow_negative_numbers = true, value_names = ["X", "Y", "Z"])]
@@ -87,8 +90,24 @@ struct Args {
     width: u32,
     #[arg(long, default_value_t = 720)]
     height: u32,
-    #[arg(long, default_value = "frame.png")]
-    out: PathBuf,
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Write a top-down shaded terrain minimap PNG centered on --pos
+    #[arg(long)]
+    minimap_out: Option<PathBuf>,
+    /// Write a top-down hypsometric heightmap PNG centered on --pos
+    #[arg(long)]
+    heightmap_out: Option<PathBuf>,
+    /// Side length in blocks for --minimap-out / --heightmap-out
+    #[arg(long, default_value_t = 512)]
+    minimap_size: i32,
+    /// Skip the Vulkan 3D render pass (requires --minimap-out and/or --heightmap-out)
+    #[arg(long)]
+    skip_3d_render: bool,
+    /// Disable supersampling, HDR/bloom/lens-flare post-processing, and raytracing for faster
+    /// software-rasterized renders
+    #[arg(long)]
+    fast_render: bool,
 
     /// Seconds without any change in the renderable chunk count (after the chunks near the camera
     /// have loaded) before rendering
@@ -131,7 +150,7 @@ fn main() -> Result<()> {
             screen,
             width: args.width,
             height: args.height,
-            output: args.out,
+            output: args.out.unwrap_or_else(|| PathBuf::from("frame.png")),
             pixels_per_point: args.ui_scale,
             settings_from_disk: args.settings_from_disk,
         };
@@ -151,6 +170,16 @@ fn main() -> Result<()> {
         .user
         .context("--user is required unless --menu is specified")?;
     anyhow::ensure!(args.pos.len() == 3, "--pos takes exactly three values");
+    let has_map_out = args.minimap_out.is_some() || args.heightmap_out.is_some();
+    let output = if args.skip_3d_render {
+        anyhow::ensure!(
+            has_map_out,
+            "When --skip-3d-render is set, at least one of --minimap-out or --heightmap-out must be specified"
+        );
+        args.out
+    } else {
+        Some(args.out.unwrap_or_else(|| PathBuf::from("frame.png")))
+    };
     let password = match args.pass {
         Some(pass) => pass,
         None => std::env::var("PEROVSKITE_PASSWORD").unwrap_or_else(|_| user.clone()),
@@ -161,12 +190,18 @@ fn main() -> Result<()> {
         username: user,
         password,
         register: args.register,
+        insecure_no_auth: args.insecure_no_auth,
         position: vec3(args.pos[0], args.pos[1], args.pos[2]),
         azimuth: args.az,
         elevation: args.el,
         width: args.width,
         height: args.height,
-        output: args.out,
+        output,
+        minimap_out: args.minimap_out,
+        heightmap_out: args.heightmap_out,
+        minimap_size: args.minimap_size,
+        skip_3d_render: args.skip_3d_render,
+        fast_render: args.fast_render,
         settle_time: Duration::from_secs_f64(args.settle_secs),
         near_radius: args.near_radius,
         max_wait: Duration::from_secs_f64(args.timeout_secs),

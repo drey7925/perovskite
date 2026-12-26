@@ -56,9 +56,18 @@ pub struct AuthService {
     db: Arc<dyn GameDatabase>,
     server_setup: opaque4::ServerSetup<PerovskiteOpaqueAuth>,
     legacy_server_setup: opaque2::ServerSetup<LegacyPerovskiteOpaqueAuth>,
+    insecure_no_auth: bool,
 }
 impl AuthService {
-    pub(crate) fn create(db: Arc<dyn GameDatabase>) -> anyhow::Result<AuthService> {
+    pub(crate) fn create(
+        db: Arc<dyn GameDatabase>,
+        insecure_no_auth: bool,
+    ) -> anyhow::Result<AuthService> {
+        if insecure_no_auth {
+            tracing::warn!(
+                "Server started with --insecure-no-auth; clients with empty opaque_request skip authentication!"
+            );
+        }
         const DB_KEY: &[u8] = b"auth_opaque4_serversetup";
         let db_key = &KeySpace::Metadata.make_key(DB_KEY);
         let server_setup = match db.get(db_key)? {
@@ -89,6 +98,7 @@ impl AuthService {
             db: db.clone(),
             server_setup,
             legacy_server_setup,
+            insecure_no_auth,
         })
     }
 
@@ -234,6 +244,17 @@ impl AuthService {
                 }
 
                 let username = validate_username(&req.username)?;
+                if self.insecure_no_auth && req.opaque_request.is_empty() {
+                    tracing::warn!(
+                        "Skipping authentication for {} (--insecure-no-auth)",
+                        username
+                    );
+                    return Ok(AuthOutcome {
+                        username,
+                        min_protocol_version: req.min_protocol_version,
+                        max_protocol_version: req.max_protocol_version,
+                    });
+                }
                 if req.register {
                     self.do_registration_flow(&req.opaque_request, &username, inbound, outbound)
                         .await?;

@@ -120,6 +120,8 @@ pub mod item_groups {
 
 /// Control of the map generator.
 pub mod default_mapgen;
+/// Experimental AI-authored map generator (enabled via `DefaultGameSettings::use_ai_mapgen`).
+pub mod ai_mapgen;
 
 /// Additional traits that allow customization of the default game's mechanics (e.g. its crafting recipes).
 pub trait DefaultGameBuilder {
@@ -232,6 +234,7 @@ impl DefaultGameBuilder for GameBuilder {
 
         tracing::info!("DefaultGame doing main initialization");
         ext.settings = game_settings::load(&data_dir)?;
+        let use_ai_mapgen = ext.settings.use_ai_mapgen;
         ext.initialized = true;
         let player_entity_id = register_player_entity(self)?;
         basic_blocks::register_basic_blocks(self)?;
@@ -247,7 +250,11 @@ impl DefaultGameBuilder for GameBuilder {
                 .ores
                 .clone();
 
-            Ok(default_mapgen::build_mapgen(blocks, seed, ores))
+            if use_ai_mapgen {
+                Ok(ai_mapgen::build_mapgen(blocks, seed, ores))
+            } else {
+                Ok(default_mapgen::build_mapgen(blocks, seed, ores))
+            }
         });
         Ok(())
     }

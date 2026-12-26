@@ -169,7 +169,7 @@ impl GameState {
             early_shutdown: CancellationToken::new(),
             mapgen_seed,
             game_behaviors,
-            auth: AuthService::create(db.clone()).unwrap(),
+            auth: AuthService::create(db.clone(), args.insecure_no_auth).unwrap(),
             time_state: Mutex::new(TimeState::new(day_length, time_of_day)),
             resync_all_player_states: tokio::sync::watch::channel(()).0,
             entities: Arc::new(entities::EntityManager::new(

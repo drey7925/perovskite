@@ -17,7 +17,7 @@
 use anyhow::Error;
 use enumflags2::{BitFlag, BitFlags};
 use perovskite_core::block_id::BlockId;
-use perovskite_core::constants::{CHUNK_SIZE_U8, CHUNK_VOLUME};
+use perovskite_core::constants::{CHUNK_SIZE, CHUNK_SIZE_U8, CHUNK_VOLUME};
 use perovskite_core::vertical_occlusion::{ChunkColumn, LightScratchpad, OcclusionField};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::{Deref, DerefMut};
@@ -225,6 +225,20 @@ impl MapChunk {
         }
     }
 
+    pub fn new_empty_for_test_or_preview(coord: ChunkCoordinate) -> MapChunk {
+        Self {
+            coord,
+            block_ids: bytemuck::allocation::zeroed_arc(),
+            extended_data: Box::default(),
+            dirty: false,
+        }
+    }
+
+    #[inline]
+    pub fn coord(&self) -> ChunkCoordinate {
+        self.coord
+    }
+
     fn serialize(
         &self,
         usage: ChunkUsage,
@@ -384,6 +398,41 @@ impl MapChunk {
             tracing::warn!("MapChunk set_block: Same block was kept, but extended data was wiped out. This is a sign of a possible bug; consider inserting a Some-but-logically-empty extended data instead")
         }
         (old_block, old_ext_data)
+    }
+
+    #[inline]
+    pub fn set_block_no_ext(&mut self, offset: ChunkOffset, block: BlockId) {
+        let index = offset.as_index();
+        self.block_ids[index].store(block.0, Ordering::Relaxed);
+        if !self.extended_data.is_empty() {
+            self.extended_data.remove(&(index as OffsetIndex));
+        }
+        self.dirty = true;
+    }
+
+    #[inline]
+    pub fn fill_column_slice(&mut self, x: u8, z: u8, y_start: u8, blocks: &[BlockId]) {
+        assert!(
+            x < CHUNK_SIZE_U8
+                && z < CHUNK_SIZE_U8
+                && (y_start as usize) + blocks.len() <= CHUNK_SIZE
+        );
+        if blocks.is_empty() {
+            return;
+        }
+        let start = ChunkOffset { x, y: y_start, z }.as_index();
+        if self.extended_data.is_empty() {
+            for (dy, &block) in blocks.iter().enumerate() {
+                self.block_ids[start + dy].store(block.0, Ordering::Relaxed);
+            }
+        } else {
+            for (dy, &block) in blocks.iter().enumerate() {
+                let index = start + dy;
+                self.block_ids[index].store(block.0, Ordering::Relaxed);
+                self.extended_data.remove(&(index as OffsetIndex));
+            }
+        }
+        self.dirty = true;
     }
 
     /// Swaps blocks at two offsets, with extended data moved along with them
