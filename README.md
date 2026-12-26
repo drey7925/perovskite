@@ -215,25 +215,146 @@ Note that this project is not endorsed, sponsored, or supported by my employer o
 
 ## AI policy
 
-Some code generation and chore tasks in this project are automated with LLM technology. Please see .agents/skills for examples of tasks that I've been automating.
+Important: this is a policy both for me and for anyone contributing.
 
-Most of the engine is handwritten; I haven't been able to get LLMs to generate reliable enough code for those components
-yet, and I strongly prefer to have direct design and implementation control anyway.
+Some code generation and chore tasks in this project are automated with LLM technology.
+Please see .agents/skills for examples of tasks that I've been automating. Note that I
+primarily use Google Antigravity with a Gemini model, but the skills should be useful with
+any modern LLM-based coding assistant.
 
-Aspirationally, after making some API improvements, context instruction files, etc, I hope to make code generation for
-game *content* viable, for a few reasons:
+Most of the engine is handwritten; while at this point LLMs can probably write pretty
+good engine code, better than I can handwrite, I still prefer to have direct design and
+implementation control over the engine. Furthermore, it's still my learning
+project, and my learning goals are met by either hand-writing the engine code, or
+using an LLM under very close and specific control of what I want done.
 
-* I don't enjoy writing game content as much as engine code anyway, but feel that game content is necessary to showcase
-  the engine
-* Being able to automatically convert from pseudocode, Lua, etc to Rust would make modding and content creation accessible
-  to a wider range of technical backgrounds
+On the other hand, I am open to LLMs generating game content:
+
+* I don't enjoy writing game content as much as engine code anyway, but we need game
+    content to test and showcase the engine.
+* Not all contributors are going to know Rust, or want to learn the unusual API, so
+    using LLMs to translate from other languages (e.g. pseudocode, Lua, Python, etc.)
+    to Rust will increase accessibility.
+
+### Mandatory: Disclosure
+
+Commits and pull requests using AI indicate that they were AI-generated (commit metadata is sufficient
+but a handwritten note in the commit message and pull request is preferable).
+
+### Fully permitted and actively encouraged: AI as code reader and explainer tool
+
+I wrote a lot of dense Rust. Some of this is trying over-engineered techniques, some
+of it is intentionally reinventing-the-wheel for my learning. Some of it was written
+when I was even worse at Rust than I am now. The code is legitimately confusing to read.
+
+By all means, use an LLM to help understand it, asking questions and requesting
+explanations.
+
+If you or the AI discover a bug while tracing through the code, please file a github issue.
+
+### Fully permitted: AI-generated bug reports
+
+If you can figure out the minimal details and reproduction steps by hand, that's fine.
+If you just ask an LLM to "generate reproduction steps for this crash log" and it comes up with something, that's also fine. Please file a github issue.
+
+### Fully permitted: tab completion and auto-imports.
+
+These are helpful, and don't change the nature of the work. For the most part, they
+act very locally, and are a great productivity booster.
+
+### Fully permitted: local changes not upstreamed
+
+Do whatever you want with your own copy of the code `¯\_(ツ)_/¯`
+
+### Fully permitted: AI code review and test generation
+
+These improve code quality. The alternative is usually fewer and less comprehensive reviews/tests.
+
+Please keep large tests in a separate file. It's fine to have smaller and more
+important tests inside the same file as the code they're testing.
+
+### Fully permitted: AI as "expert typist" or "Rust API translator" for game content
+
+If you keep explicit decisions over gameplay, the LLM's decisions are much more
+mechanical and constrained by your decisions, the skill files, and the modding API.
+
+For example, "Please add a boardwalk block that uses axis-aligned bounding boxes and
+a wood planks texture. It can be crafted from five wood planks in an 'inverted U'
+shape. I'll fill in the exact bounding boxes later, just give me a placeholder" is
+perfectly fine - you decided what gameplay effect you wanted, and left the mechanics
+and the other boring parts to the LLM.
+
+You don't have to be literal, but you should be explicit. For example, it's OK to say
+"a player mining deep underground for 2 minutes with a steel pickaxe should get
+enough diamonds to craft [thing]" - you've decided what the gameplay is like, and
+the computer figures out how many diamonds there actually are in a 2-minute stretch
+of mining with the given tool.
+
+If you are asking the LLM to make a gameplay or creative decision for you, this
+section does **not** apply.
+
+### Fully permitted: AI as translator across programming languages, for game content
+
+You write a mod in a different language, making all of the decisions that someone
+needs to make while handwriting that mod, and then you give it to an LLM and say
+"please translate this to Perovskite's API."
+
+Or, you take an existing mod for a different game _where you already have permission_
+to make a translation, and hand it to the LLM.
+
+### Fully permitted: incidental engine fixes
+
+Fixing typos, style, and other minor nits in the engine is fine, when an LLM tool does
+so as part of a larger permitted task. For example, when an agent was experimenting with
+the mapgen, it identified a stupid typo (comparing coord.x to other_coord.y) and fixed it.
+
+### Fully permitted: tools for LLM agents to use
+
+Tools for LLM agents (e.g. to get a screenshot of the world without needing a GPU and
+keyboard/mouse) are fine, and encouraged. If the changes bleed too far into engine code, see
+below.
+
+### Caution: "Vibes-based" or open-ended game content design
+
+If you're using LLMs to help design content (rather than just typing in a detailed
+description), you're basically asking the LLM to make design decisions for you.
+
+This is ***partially permitted but must be quarantined***.
+
+* The feature must be opt-in with a setting that discloses it as AI-designed.
+* If the setting is disabled, the game must still be playable - either because it's non-essential
+  gameplay, or because a human-designed alternative is available.
+
+For example, [this prompt](https://gist.github.com/drey7925/1f9b6c0f0703587c3e5bb96ec69e5797)
+led to an AI-generated mapgen, which is locked behind a `use_ai_mapgen` setting as a
+result of this policy. In order to meet the policy, the AI mapgen is opt-in behind a setting,
+and the existing human-authored mapgen is still available when the setting is off.
+
+### Strictly forbidden: "Vibes-based" or open-ended design in the engine
+
+(applies to perovskite_server, perovskite_client, perovskite_core, and the underlying registration/startup
+functionality of perovskite_game_api)
+
+Engine code is subtle, not all invariants have tests, and LLMs still make reasoning errors. Plus,
+I still have strong design opinions on the engine - whether or not those opinions are "correct",
+I would still like to make reasoned technical decisions and be able to explain them, and the engine is
+tied to my personal learning goals for the project.
+
+I'd rather you just send me a feature request, and we'll discuss it to come up with a design. Then I'll
+either hand-write it, LLM it if the design is substantial enough that the LLM becomes a mechanical
+translation, or hand the design back to you to implement if you'd like.
+
+### Strictly forbidden: AI-generated media.
 
 No AI is used for image generation, textures, "AI art" generation, etc. The AI skill files for creating game content include this as a policy.
 
-### Pull requests and AI
+Not only is the provenance confusing, but it usually looks like slop. If you can't
+make a texture, at least pick a solid color or put together _something_. But
+honestly, find a way to use an image editor to make a little 16x16 texture.
 
-Please indicate in any pull requests if code was primarily generated with an AI tool/agent. Please no AI-generated unsafe Rust;
-I would prefer that it be handwritten and verified. Of course, AI code review, test generation, etc is good as an additional signal that unsafe code is sound.
+There's also a lot of joy in going out and hand-recording sounds. For example, I
+recorded some of the footstep sounds by going out and hiking across various surfaces,
+with the added benefit of getting some fresh air and exercise.
 
-Please do not contribute media (textures, audio, etc.) that you did not either photograph, record, or draw yourself.
 Non-AI tools like image/audio editors, denoising, etc are fine.
+
