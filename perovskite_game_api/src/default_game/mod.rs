@@ -118,10 +118,10 @@ pub mod item_groups {
     pub use super::block_groups::WOOD_PLANKS;
 }
 
-/// Control of the map generator.
-pub mod default_mapgen;
 /// Experimental AI-authored map generator (enabled via `DefaultGameSettings::use_ai_mapgen`).
 pub mod ai_mapgen;
+/// Control of the map generator.
+pub mod default_mapgen;
 
 /// Additional traits that allow customization of the default game's mechanics (e.g. its crafting recipes).
 pub trait DefaultGameBuilder {

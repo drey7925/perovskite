@@ -2,7 +2,7 @@
 
 This document catalogs the emergent techniques available in `perovskite_game_api` and the underlying `perovskite_server` primitives. It focuses on how these tools *compose* into complex, compelling gameplay systems — tech trees, electric grids, logistics networks, automated machines, and more.
 
-The source map files in `.claude/` describe *what* each module contains. This cookbook describes *how to combine* those modules into things that don't exist yet.
+The source map files in `.agents/` describe *what* each module contains. This cookbook describes *how to combine* those modules into things that don't exist yet.
 
 ---
 
@@ -1154,4 +1154,4 @@ Here's how these techniques layer into some example tech systems.
 
 ---
 
-*This cookbook was generated from analysis of `perovskite_game_api` and `perovskite_server`. Cross-reference `.claude/sourcemap_game_api.md` and `.claude/sourcemap_server.md` for API overview, and `perovskite_game_api/src/circuits/` for the most comprehensive working example of almost all these patterns in one place. Rustdoc/source code has the most authoritative API documentation.*
+*This cookbook was generated from analysis of `perovskite_game_api` and `perovskite_server`. Cross-reference `.agents/sourcemap_game_api.md` and `.agents/sourcemap_server.md` for API overview, and `perovskite_game_api/src/circuits/` for the most comprehensive working example of almost all these patterns in one place. Rustdoc/source code has the most authoritative API documentation.*

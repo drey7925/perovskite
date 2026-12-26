@@ -215,7 +215,7 @@ Note that this project is not endorsed, sponsored, or supported by my employer o
 
 ## AI policy
 
-Some code generation and chore tasks in this project are automated with LLM technology. Please see .claude/skills for examples of tasks that I've been automating.
+Some code generation and chore tasks in this project are automated with LLM technology. Please see .agents/skills for examples of tasks that I've been automating.
 
 Most of the engine is handwritten; I haven't been able to get LLMs to generate reliable enough code for those components
 yet, and I strongly prefer to have direct design and implementation control anyway.
