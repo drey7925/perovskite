@@ -1,5 +1,4 @@
 use anyhow::{ensure, Context, Result};
-use perovskite_core::block_id::special_block_defs::UNLOADED_CHUNK_BLOCK_ID;
 use perovskite_core::block_id::BlockId;
 use std::collections::HashSet;
 use std::num::NonZeroU32;
