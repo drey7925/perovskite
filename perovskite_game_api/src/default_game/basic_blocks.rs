@@ -1501,7 +1501,10 @@ fn register_test_audio_block(game_builder: &mut GameBuilder) -> Result<()> {
 mod tests {
     use crate::test_support::TestFixture;
     use googletest::prelude::*;
-    use perovskite_core::constants::CHUNK_SIZE_I32;
+    use perovskite_core::{
+        constants::CHUNK_SIZE_I32,
+        coordinates::{ChunkCoordinate, ChunkOffset},
+    };
 
     #[gtest]
     fn test_water_flows_downward(fixture: &TestFixture) -> googletest::Result<()> {
@@ -1512,6 +1515,20 @@ mod tests {
         use perovskite_server::game_state::GameState;
 
         fixture.start_server(|builder| crate::configure_default_game(builder))?;
+
+        // Load a bunch of chunks around the origin
+        fixture.run_assertions_in_server(|gs: &GameState| {
+            for x in -2..=2 {
+                for z in -2..=2 {
+                    for y in -2..=2 {
+                        let coord =
+                            ChunkCoordinate::new(x, y, z).with_offset(ChunkOffset::new(0, 0, 0));
+                        let _ = gs.game_map().get_block(coord).or_fail()?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
 
         // Case 1: Non-boundary
         fixture.run_assertions_in_server(|gs: &GameState| {
