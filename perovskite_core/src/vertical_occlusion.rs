@@ -5,10 +5,11 @@
 mod tests;
 
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Not};
+use std::sync::atomic::AtomicU32;
 
 use bitvec::prelude as bv;
 
-use crate::block_id::BlockId;
+use crate::block_id::{AtomicBlockIdExt, BlockId};
 use crate::constants::{
     CHUNK_SIZE, CHUNK_SIZE_I32, EXTENDED_CHUNK_OFFSET, EXTENDED_CHUNK_SIZE_XZ,
     EXTENDED_CHUNK_SIZE_Y, EXTENDED_CHUNK_VOLUME, EXTENDED_OVERLAP_RANGES_XZ,
@@ -203,28 +204,55 @@ impl<S: SyncBackend> ChunkColumn<S> {
 
     /// Returns the incoming light and weather for the given chunk.
     /// Takes a short-lived read lock.
-    pub fn get_incoming_light_and_weather(&self, y: i32) -> Option<Occlusions> {
-        self.present.get(&y).map(|x| {
-            let lock = x.lock();
-            Occlusions {
-                light: lock.incoming_light,
-                weather: lock.incoming_weather,
-            }
-        })
+    pub fn get_incoming_light_and_weather(&self, y: i32) -> Occlusions {
+        self.present
+            .range(y..)
+            .next()
+            .map(|(k, v)| {
+                let lock = v.lock();
+                if *k == y {
+                    Occlusions {
+                        light: lock.incoming_light,
+                        weather: lock.incoming_weather,
+                    }
+                } else {
+                    Occlusions {
+                        light: lock.outgoing_light(),
+                        weather: lock.outgoing_weather(),
+                    }
+                }
+            })
+            .unwrap_or(Occlusions::all_on())
     }
 
-    pub fn get_incoming_light(&self, y: i32) -> Option<OcclusionField> {
-        self.present.get(&y).map(|x| {
-            let lock = x.lock();
-            lock.incoming_light
-        })
+    pub fn get_incoming_light(&self, y: i32) -> OcclusionField {
+        self.present
+            .range(y..)
+            .next()
+            .map(|(k, v)| {
+                let lock = v.lock();
+                if *k == y {
+                    lock.incoming_light
+                } else {
+                    lock.outgoing_light()
+                }
+            })
+            .unwrap_or(OcclusionField::all_on())
     }
 
-    pub fn get_incoming_weather(&self, y: i32) -> Option<OcclusionField> {
-        self.present.get(&y).map(|x| {
-            let lock = x.lock();
-            lock.incoming_weather
-        })
+    pub fn get_incoming_weather(&self, y: i32) -> OcclusionField {
+        self.present
+            .range(y..)
+            .next()
+            .map(|(k, v)| {
+                let lock = v.lock();
+                if *k == y {
+                    lock.incoming_weather
+                } else {
+                    lock.outgoing_weather()
+                }
+            })
+            .unwrap_or(OcclusionField::all_on())
     }
 
     pub fn copy_keys(&self) -> Vec<i32> {
@@ -242,6 +270,12 @@ impl Occlusions {
         Self {
             light: OcclusionField::zero(),
             weather: OcclusionField::zero(),
+        }
+    }
+    pub fn all_on() -> Self {
+        Self {
+            light: OcclusionField::all_on(),
+            weather: OcclusionField::all_on(),
         }
     }
 }
@@ -539,11 +573,28 @@ fn check_propagation_and_push<F>(
     }
 }
 
+pub trait BlockIdStorage {
+    fn get(&self) -> BlockId;
+}
+impl BlockIdStorage for BlockId {
+    #[inline(always)]
+    fn get(&self) -> BlockId {
+        *self
+    }
+}
+impl BlockIdStorage for AtomicU32 {
+    #[inline(always)]
+    fn get(&self) -> BlockId {
+        self.load_block_relaxed()
+    }
+}
+
 pub trait ChunkBuffer {
+    type Storage: BlockIdStorage;
     /// Returns a single block at the given coordinate
     fn get(&self, offset: ChunkOffset) -> BlockId;
     /// Returns a slice of (x, 0, z), (x, 1, z), ..., (x, 15, z)
-    fn vertical_slice(&self, x: u8, z: u8) -> &[BlockId];
+    fn vertical_slice(&self, x: u8, z: u8) -> &[Self::Storage];
 }
 
 /// A type that holds a chunk and the immediately adjacent chunks
@@ -637,8 +688,11 @@ pub fn propagate_light_and_occlusion<const ENABLE_WEATHER: bool>(
                                 global_inbound_lights.get(x_fine as u8, z_fine as u8);
                             let mut global_weather =
                                 global_inbound_weather.get(x_fine as u8, z_fine as u8);
-                            for (&block_id, y_fine) in
-                                subslice.iter().rev().zip(y_fine_range.clone().rev())
+                            for (block_id, y_fine) in subslice
+                                .iter()
+                                .map(BlockIdStorage::get)
+                                .rev()
+                                .zip(y_fine_range.clone().rev())
                             {
                                 let y = y_base + y_fine as i32;
                                 let propagates_light = propagates_light(block_id);

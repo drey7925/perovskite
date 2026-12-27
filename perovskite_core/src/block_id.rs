@@ -15,7 +15,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use anyhow::{ensure, Result};
-use std::fmt::Debug;
+use std::{
+    fmt::Debug,
+    sync::atomic::{AtomicU32, Ordering},
+};
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -142,5 +145,21 @@ impl Debug for BlockId {
             self.0 >> 12,
             self.0 & BLOCK_VARIANT_MASK
         ))
+    }
+}
+
+pub trait AtomicBlockIdExt {
+    fn load_block_relaxed(&self) -> BlockId;
+    fn store_block_relaxed(&self, id: BlockId);
+}
+
+impl AtomicBlockIdExt for AtomicU32 {
+    #[inline(always)]
+    fn load_block_relaxed(&self) -> BlockId {
+        BlockId(self.load(Ordering::Relaxed))
+    }
+    #[inline(always)]
+    fn store_block_relaxed(&self, id: BlockId) {
+        self.store(id.0, Ordering::Relaxed)
     }
 }

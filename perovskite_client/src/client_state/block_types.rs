@@ -1,4 +1,5 @@
 use anyhow::{ensure, Context, Result};
+use perovskite_core::block_id::special_block_defs::UNLOADED_CHUNK_BLOCK_ID;
 use perovskite_core::block_id::BlockId;
 use std::collections::HashSet;
 use std::num::NonZeroU32;
@@ -339,7 +340,8 @@ impl ClientBlockTypeManager {
         // Hence, a bitvec is the initial, and likely the fastest, approach. I can't imagine that bloom filtering would be cheap compared to bit reads, even if
         // we do have some caches misses along the way.
         //
-        // n.b. the working set for the light propagation algorithm is at least 110 KiB.
+        // n.b. the working set for the light propagation algorithm was at least 110 KiB with chunk16, and is presumably much
+        // larger for chunk32.
         if id.index() < self.light_propagators.len() {
             self.light_propagators[id.index()]
         } else {

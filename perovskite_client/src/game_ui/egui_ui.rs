@@ -6,6 +6,7 @@ use egui::{
 };
 use itertools::Itertools;
 use perovskite_core::chat::ChatMessage;
+use perovskite_core::coordinates::BlockCoordinate;
 use perovskite_core::items::ItemStackExt;
 use perovskite_core::protocol::blocks::BlockTypeDef;
 use perovskite_core::protocol::items::{ItemDef, ItemStack};
@@ -1206,14 +1207,21 @@ impl EguiUi {
             })
             .show(ctx, |ui| {
                 let pos = state.weakly_ordered_last_position();
+                let block_pos = BlockCoordinate::try_from(pos.position);
+                let chunk = match block_pos {
+                    Ok(bp) => {
+                        let chunk = bp.chunk();
+                        format!("({}, {}, {})", chunk.x, chunk.y, chunk.z)
+                    },
+                    Err(_) => "(?, ?, ?)".to_string()
+                };
                 ui.label(
                     egui::RichText::new(format!(
-                        "Location: ({:.3}, {:.3}, {:.3}), facing ({:.1}, {:.1})",
-                        // cast to i32 to avoid spamming a ton of decimal places from the
-                        // smoothing algorithm
+                        "Location: ({:.3}, {:.3}, {:.3}), chunk {}, facing ({:.1}, {:.1})",
                         pos.position.x,
                         pos.position.y,
                         pos.position.z,
+                        chunk,
                         pos.face_direction.0,
                         pos.face_direction.1
                     ))

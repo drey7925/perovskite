@@ -13,6 +13,7 @@ use perovskite_core::coordinates::ChunkCoordinate;
 use rustc_hash::FxHashMap;
 use smallvec::{smallvec, SmallVec};
 use std::fmt::Debug;
+use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
 use tracy_client::span;
 use vulkano::buffer::{Buffer, BufferCreateInfo, BufferUsage, Subbuffer};
@@ -169,7 +170,7 @@ impl RaytraceBufferManager {
         Ok(())
     }
 
-    pub(crate) fn contract_ids(src: &[u32; PADDED_CHUNK_VOLUME]) -> Box<[u32; CHUNK_VOLUME]> {
+    pub(crate) fn contract_ids(src: &[AtomicU32; PADDED_CHUNK_VOLUME]) -> Box<[u32; CHUNK_VOLUME]> {
         use perovskite_core::constants::{CHUNK_SIZE, PADDED_CHUNK_SIZE};
         let mut dst: Box<[u32; CHUNK_VOLUME]> = bytemuck::zeroed_box();
         for i in 0..CHUNK_SIZE {
@@ -178,7 +179,8 @@ impl RaytraceBufferManager {
                     dst[i * CHUNK_SIZE * CHUNK_SIZE + j * CHUNK_SIZE + k] =
                         src[(i + 1) * PADDED_CHUNK_SIZE * PADDED_CHUNK_SIZE
                             + (j + 1) * PADDED_CHUNK_SIZE
-                            + (k + 1)];
+                            + (k + 1)]
+                            .load(std::sync::atomic::Ordering::Relaxed);
                 }
             }
         }
@@ -188,7 +190,7 @@ impl RaytraceBufferManager {
     pub(crate) fn push_chunk(
         &self,
         coord: ChunkCoordinate,
-        blocks: Option<&[u32; PADDED_CHUNK_VOLUME]>,
+        blocks: Option<&[AtomicU32; PADDED_CHUNK_VOLUME]>,
         lights: Option<&[u8; PADDED_CHUNK_VOLUME]>,
     ) -> Result<()> {
         let mut state = self.state.lock();

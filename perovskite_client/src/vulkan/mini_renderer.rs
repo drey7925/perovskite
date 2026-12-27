@@ -5,22 +5,23 @@ use super::{
     },
     LoadOp, RenderPassHolder, RenderPassId, VulkanContext,
 };
-use crate::vulkan::atlas::TextureAtlas;
-use crate::vulkan::block_renderer::VkChunkRaytraceData;
 use crate::vulkan::shaders::cube_geometry::RenderPasses;
 use crate::vulkan::shaders::vert_3d::UniformData;
+use crate::vulkan::shaders::SceneState;
 use crate::vulkan::shaders::VkDrawBufferGpu;
-use crate::{client_state::chunk::ChunkDataView, vulkan::shaders::SceneState};
+use crate::{client_state::chunk::LockedNonEmptyChunkDataView, vulkan::atlas::TextureAtlas};
 use anyhow::{ensure, Context, Result};
 use cgmath::{vec3, Deg, Matrix4, SquareMatrix};
 use enum_map::enum_map;
 use image::{DynamicImage, RgbaImage};
+use perovskite_core::coordinates::ChunkOffsetForOcclusionExt;
 use perovskite_core::{
-    block_id::BlockId, constants::PADDED_CHUNK_VOLUME, coordinates::ChunkOffset,
+    block_id::{AtomicBlockIdExt, BlockId},
+    constants::PADDED_CHUNK_VOLUME,
+    coordinates::ChunkOffset,
 };
-use perovskite_core::{coordinates::ChunkOffsetForOcclusionExt, protocol::map::ClientExtendedData};
 use smallvec::smallvec;
-use std::iter;
+use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
 use tinyvec::array_vec;
 use vulkano::command_buffer::{
@@ -51,7 +52,7 @@ pub(crate) struct MiniBlockRenderer {
     framebuffers: Vec<(Arc<ImageView>, Arc<Framebuffer>, Subbuffer<[u8]>)>,
     cube_pipeline: CubePipelineWrapper,
     uniform: Subbuffer<UniformData>,
-    fake_chunks: Vec<Box<[BlockId; PADDED_CHUNK_VOLUME]>>,
+    fake_chunks: Vec<Box<[AtomicU32; PADDED_CHUNK_VOLUME]>>,
 }
 impl MiniBlockRenderer {
     pub(crate) fn new(
@@ -171,9 +172,7 @@ impl MiniBlockRenderer {
             framebuffers,
             cube_pipeline,
             uniform,
-            fake_chunks: iter::repeat(bytemuck::zeroed_box())
-                .take(BATCH_SIZE)
-                .collect(),
+            fake_chunks: (0..BATCH_SIZE).map(|_| bytemuck::zeroed_box()).collect(),
         })
     }
 
@@ -226,11 +225,11 @@ impl MiniBlockRenderer {
         let mut vtx = vec![];
         let mut idx = vec![];
 
-        let fake_chunk = &mut self.fake_chunks[index];
-        fake_chunk[ChunkOffset { x: 0, y: 0, z: 0 }.as_padded_index()] = block_id;
-        let fake_chunk_data = FakeChunkDataView {
-            block_ids: fake_chunk.as_ref(),
-        };
+        let fake_chunk = &self.fake_chunks[index];
+        fake_chunk[ChunkOffset { x: 0, y: 0, z: 0 }.as_padded_index()]
+            .store_block_relaxed(block_id);
+        let fake_chunk_data =
+            LockedNonEmptyChunkDataView::from_fake_blocks(&fake_chunk, &FAKE_LIGHTMAP);
         let offset = ChunkOffset { x: 0, y: 0, z: 0 };
 
         block_renderer.render_single_block(
@@ -290,36 +289,6 @@ impl MiniBlockRenderer {
 }
 
 static FAKE_LIGHTMAP: [u8; PADDED_CHUNK_VOLUME] = [255; PADDED_CHUNK_VOLUME];
-
-struct FakeChunkDataView<'a> {
-    block_ids: &'a [BlockId; PADDED_CHUNK_VOLUME],
-}
-impl<'a> ChunkDataView for FakeChunkDataView<'a> {
-    fn is_empty_optimization_hint(&self) -> bool {
-        false
-    }
-
-    fn block_ids(&self) -> &[BlockId; PADDED_CHUNK_VOLUME] {
-        self.block_ids
-    }
-
-    fn lightmap(&self) -> &[u8; PADDED_CHUNK_VOLUME] {
-        &FAKE_LIGHTMAP
-    }
-
-    // fn weather(&self) -> &bitvec::BitArr!(for PADDED_CHUNK_VOLUME) {
-    //     &bitvec::array::BitArray::ZERO
-    // }
-
-    fn client_ext_data(&self, _offset: ChunkOffset) -> Option<&ClientExtendedData> {
-        None
-    }
-
-    fn raytrace_data(&self) -> Option<&VkChunkRaytraceData> {
-        log::warn!("Tried to access raytrace data from FakeChunkDataView");
-        None
-    }
-}
 
 lazy_static::lazy_static! {
     static ref SCENE_STATE: SceneState = {

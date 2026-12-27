@@ -15,7 +15,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,8 @@ use cgmath::{vec3, vec4, ElementWise, InnerSpace, Matrix4, Vector3, Vector4};
 use dashmap::DashMap;
 use enum_map::{enum_map, EnumMap};
 use log::warn;
+use perovskite_core::block_id::special_block_defs::{AIR_ID, UNLOADED_CHUNK_BLOCK_ID};
+use perovskite_core::block_id::AtomicBlockIdExt;
 use perovskite_core::constants::{
     CHUNK_SIZE, CHUNK_SIZE_F64, CHUNK_SIZE_U8, CHUNK_VOLUME, PADDED_CHUNK_SIZE, PADDED_CHUNK_VOLUME,
 };
@@ -57,11 +60,13 @@ use vulkano::DeviceSize;
 
 pub(crate) trait ChunkDataView {
     fn is_empty_optimization_hint(&self) -> bool;
-    fn block_ids(&self) -> &[BlockId; PADDED_CHUNK_VOLUME];
+    fn block_ids(&self) -> Option<&Arc<[AtomicU32; PADDED_CHUNK_VOLUME]>>;
     fn lightmap(&self) -> &[u8; PADDED_CHUNK_VOLUME];
     // fn weather(&self) -> &bitvec::BitArr!(for PADDED_CHUNK_VOLUME);
     fn get_block(&self, offset: ChunkOffset) -> BlockId {
-        self.block_ids()[offset.as_padded_index()]
+        self.block_ids()
+            .map(|x| x[offset.as_padded_index()].load_block_relaxed())
+            .unwrap_or(BlockId(0))
     }
     #[allow(dead_code)]
     fn client_ext_data(&self, offset: ChunkOffset) -> Option<&ClientExtendedData>;
@@ -69,19 +74,37 @@ pub(crate) trait ChunkDataView {
 
     fn effective_rt_data(
         &self,
-    ) -> Option<(&[u32; PADDED_CHUNK_VOLUME], &[u8; PADDED_CHUNK_VOLUME])> {
+    ) -> Option<(
+        &[AtomicU32; PADDED_CHUNK_VOLUME],
+        &[u8; PADDED_CHUNK_VOLUME],
+    )> {
         let rt_blocks = if let Some(rt) = self.raytrace_data() {
-            rt.blocks.as_deref()
+            rt.blocks.deref()
         } else {
             return None;
         };
-        let chunk = rt_blocks.unwrap_or_else(|| bytemuck::must_cast_ref(self.block_ids()));
         let lights = self.lightmap();
-        Some((chunk, lights))
+        Some((rt_blocks, lights))
     }
 }
 
 pub(crate) struct LockedChunkDataView<'a>(RwLockReadGuard<'a, ChunkData>);
+
+impl<'a> LockedChunkDataView<'a> {
+    pub(crate) fn maybe_nonempty(&'a self) -> Option<LockedNonEmptyChunkDataView<'a>> {
+        if self.is_empty_optimization_hint() {
+            return None;
+        }
+        match (self.0.block_ids.as_ref(), self.0.lightmap.as_deref()) {
+            (Some(blocks), Some(lightmap)) => {
+                Some(LockedNonEmptyChunkDataView(blocks.deref(), lightmap))
+            }
+            // this second case shouldn't happen, should it?
+            (Some(block), None) => Some(LockedNonEmptyChunkDataView(block.deref(), &ZERO_LIGHTMAP)),
+            _ => None,
+        }
+    }
+}
 
 impl ChunkDataView for LockedChunkDataView<'_> {
     fn is_empty_optimization_hint(&self) -> bool {
@@ -89,10 +112,10 @@ impl ChunkDataView for LockedChunkDataView<'_> {
             .0
             .block_ids
             .as_ref()
-            .is_some_and(|x| x.iter().any(|&v| v != BlockId(0))))
+            .is_some_and(|x| x.iter().any(|v| v.load_block_relaxed() != BlockId(0))))
     }
-    fn block_ids(&self) -> &[BlockId; PADDED_CHUNK_VOLUME] {
-        self.0.block_ids.as_deref().unwrap_or(&ZERO_CHUNK)
+    fn block_ids(&self) -> Option<&Arc<[AtomicU32; PADDED_CHUNK_VOLUME]>> {
+        self.0.block_ids.as_ref()
     }
 
     fn lightmap(&self) -> &[u8; PADDED_CHUNK_VOLUME] {
@@ -115,14 +138,46 @@ impl ChunkDataView for LockedChunkDataView<'_> {
     }
 }
 
+pub(crate) struct LockedNonEmptyChunkDataView<'a>(
+    &'a [AtomicU32; PADDED_CHUNK_VOLUME],
+    &'a [u8; PADDED_CHUNK_VOLUME],
+);
+impl<'a> LockedNonEmptyChunkDataView<'a> {
+    pub(crate) fn block_ids(&self) -> &[AtomicU32; PADDED_CHUNK_VOLUME] {
+        self.0
+    }
+
+    pub(crate) fn lightmap(&self) -> &[u8; PADDED_CHUNK_VOLUME] {
+        self.1
+    }
+    pub(crate) fn from_fake_blocks(
+        blocks: &'a [AtomicU32; PADDED_CHUNK_VOLUME],
+        lightmap: &'a [u8; PADDED_CHUNK_VOLUME],
+    ) -> Self {
+        Self(blocks, lightmap)
+    }
+}
+
 pub(crate) struct ChunkDataViewMut<'a>(RwLockWriteGuard<'a, ChunkData>);
 
 pub(crate) fn hash_rt(
-    data: Option<(&[u32; PADDED_CHUNK_VOLUME], &[u8; PADDED_CHUNK_VOLUME])>,
+    data: Option<(
+        &[AtomicU32; PADDED_CHUNK_VOLUME],
+        &[u8; PADDED_CHUNK_VOLUME],
+    )>,
 ) -> (u64, u64) {
+    struct HashProxy<'a>(&'a [AtomicU32; PADDED_CHUNK_VOLUME]);
+    impl<'a> Hash for HashProxy<'a> {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.0
+                .iter()
+                .for_each(|x| x.load_block_relaxed().hash(state));
+        }
+    }
+
     let mut blocks_hasher = FxHasher::default();
     let mut lights_hasher = FxHasher::default();
-    data.map(|x| x.0).hash(&mut blocks_hasher);
+    data.map(|x| HashProxy(x.0)).hash(&mut blocks_hasher);
     data.map(|x| x.1).hash(&mut lights_hasher);
     (blocks_hasher.finish(), lights_hasher.finish())
 }
@@ -133,15 +188,13 @@ impl<'a> ChunkDataViewMut<'a> {
             .0
             .block_ids
             .as_ref()
-            .is_some_and(|x| x.iter().any(|&v| v != BlockId(0)))
+            .is_some_and(|x| x.iter().any(|v| v.load_block_relaxed() != BlockId(0)))
     }
 
-    pub(crate) fn block_ids(&self) -> &[BlockId; PADDED_CHUNK_VOLUME] {
-        self.0.block_ids.as_deref().unwrap_or(&ZERO_CHUNK)
+    pub(crate) fn block_ids(&self) -> Option<&Arc<[AtomicU32; PADDED_CHUNK_VOLUME]>> {
+        self.0.block_ids.as_ref()
     }
-    pub(crate) fn block_ids_mut(&mut self) -> Option<&mut [BlockId; PADDED_CHUNK_VOLUME]> {
-        self.0.block_ids.as_deref_mut()
-    }
+
     pub(crate) fn lightmap_mut(&mut self) -> &mut [u8; PADDED_CHUNK_VOLUME] {
         self.0.lightmap.get_or_insert_with(|| {
             log::warn!("Filling nonexisting lightmap in mutator; likely a bug");
@@ -179,7 +232,7 @@ impl<'a> ChunkDataViewMut<'a> {
         self.0
             .block_ids
             .as_ref()
-            .map(|x| x[offset.as_padded_index()])
+            .map(|x| x[offset.as_padded_index()].load_block_relaxed())
             .unwrap_or(BlockId(0))
     }
     #[allow(dead_code)]
@@ -192,21 +245,25 @@ impl<'a> ChunkDataViewMut<'a> {
 
     fn effective_rt_data(
         &self,
-    ) -> Option<(&[u32; PADDED_CHUNK_VOLUME], &[u8; PADDED_CHUNK_VOLUME])> {
+    ) -> Option<(
+        &[AtomicU32; PADDED_CHUNK_VOLUME],
+        &[u8; PADDED_CHUNK_VOLUME],
+    )> {
         let rt_blocks = if let Some(rt) = &self.0.raytrace_data {
-            rt.blocks.as_deref()
+            rt.blocks.deref()
         } else {
             return None;
         };
-        let chunk = rt_blocks.unwrap_or_else(|| bytemuck::must_cast_ref(self.block_ids()));
         let lights = self.lightmap();
-        Some((chunk, lights))
+        Some((rt_blocks, lights))
     }
 }
 
-const ZERO_CHUNK: [BlockId; PADDED_CHUNK_VOLUME] = [BlockId(0); PADDED_CHUNK_VOLUME];
+pub(crate) static ZERO_CHUNK: [AtomicU32; PADDED_CHUNK_VOLUME] =
+    [const { AtomicU32::new(0) }; PADDED_CHUNK_VOLUME];
 const ZERO_LIGHTMAP: [u8; PADDED_CHUNK_VOLUME] = [0; PADDED_CHUNK_VOLUME];
 
+#[derive(Debug)]
 pub(crate) enum ChunkRenderState {
     /// We don't have this chunk's neighbors yet. It's not ready to render.
     NeedProcessing,
@@ -225,7 +282,7 @@ pub(crate) enum ChunkRenderState {
 pub(crate) struct ChunkData {
     /// Block_ids within this chunk *and* its neighbors.
     /// Future memory optimization - None if the chunk is all-air
-    pub(crate) block_ids: Option<Box<[BlockId; PADDED_CHUNK_VOLUME]>>,
+    pub(crate) block_ids: Option<Arc<[AtomicU32; PADDED_CHUNK_VOLUME]>>,
     /// The calculated lightmap for this chunk + immediate neighbor blocks. The data is encoded as follows:
     /// Bottom four bits: local lighting
     /// Top four bits: global lighting
@@ -340,7 +397,7 @@ impl ClientChunk {
         block_ids: &[u32; CHUNK_VOLUME],
         ced: Vec<ClientExtendedData>,
         block_types: &ClientBlockTypeManager,
-    ) -> Result<(ClientChunk, OcclusionField, OcclusionField)> {
+    ) -> Result<(ClientChunk, OcclusionField, OcclusionField, bool)> {
         let (light_occlusion, weather_occlusion) = get_occlusion_for_proto(block_ids, block_types);
         let block_ids = Self::expand_ids(block_ids);
         let lightmap = if block_ids.is_some() {
@@ -359,12 +416,18 @@ impl ClientChunk {
         for val in ced {
             client_ext_data.insert(val.offset_in_chunk as u16, val);
         }
+
+        let block_ids_was_some = block_ids.is_some();
         Ok((
             ClientChunk {
                 coord,
                 chunk_data: RwLock::new(ChunkData {
                     block_ids,
-                    render_state: ChunkRenderState::NeedProcessing,
+                    render_state: if block_ids_was_some {
+                        ChunkRenderState::NeedProcessing
+                    } else {
+                        ChunkRenderState::NoRender
+                    },
                     lightmap,
                     // weather,
                     client_ext_data,
@@ -381,6 +444,7 @@ impl ClientChunk {
             },
             light_occlusion,
             weather_occlusion,
+            block_ids_was_some,
         ))
     }
 
@@ -485,18 +549,22 @@ impl ClientChunk {
         }
     }
 
-    fn expand_ids(ids: &[u32; CHUNK_VOLUME]) -> Option<Box<[BlockId; PADDED_CHUNK_VOLUME]>> {
+    fn expand_ids(ids: &[u32; CHUNK_VOLUME]) -> Option<Arc<[AtomicU32; PADDED_CHUNK_VOLUME]>> {
         if ids.iter().all(|&x| x == 0) {
             return None;
         }
-        let mut result: Box<[BlockId; PADDED_CHUNK_VOLUME]> = bytemuck::zeroed_box();
+        let result: Arc<[AtomicU32; PADDED_CHUNK_VOLUME]> = bytemuck::zeroed_arc();
+        // until we return, there can be no concurrent access
         for i in 0..CHUNK_SIZE {
             for j in 0..CHUNK_SIZE {
                 for k in 0..CHUNK_SIZE {
                     result[(i + 1) * PADDED_CHUNK_SIZE * PADDED_CHUNK_SIZE
                         + (j + 1) * PADDED_CHUNK_SIZE
-                        + (k + 1)] =
-                        BlockId::from(ids[i * CHUNK_SIZE * CHUNK_SIZE + j * CHUNK_SIZE + k]);
+                        + (k + 1)]
+                        .store(
+                            ids[i * CHUNK_SIZE * CHUNK_SIZE + j * CHUNK_SIZE + k],
+                            Ordering::Relaxed,
+                        );
                 }
             }
         }
@@ -572,15 +640,19 @@ impl ClientChunk {
 
         let mut chunk_data = self.chunk_data.write();
         if chunk_data.block_ids.is_none() {
-            chunk_data.block_ids = Some(bytemuck::zeroed_box());
+            chunk_data.block_ids = Some(bytemuck::zeroed_arc());
         }
-        let old_id = chunk_data.block_ids.as_mut().unwrap()[block_coord.offset().as_padded_index()];
+        let old_id = chunk_data.block_ids.as_mut().unwrap()[block_coord.offset().as_padded_index()]
+            .load_block_relaxed();
         let new_id = BlockId::from(proto.new_id);
-        // TODO future optimization: check whether a change in variant actually requires
-        // a redraw
+        // This looks like an atomic monstrosity. The shared-memory singleplayer case will bypass this.
+        // In the network client case, the single-threaded inbound worker is the one doing this, so
+        // there is no actual contention or concurrent access. The neighbor fill only reads non-edge chunk
+        // data and writes the edges
         if old_id != new_id {
             chunk_data.render_state = ChunkRenderState::NeedProcessing;
-            chunk_data.block_ids.as_mut().unwrap()[block_coord.offset().as_padded_index()] = new_id;
+            chunk_data.block_ids.as_mut().unwrap()[block_coord.offset().as_padded_index()]
+                .store_block_relaxed(new_id);
         }
         match proto.new_client_ext_data {
             None => {
@@ -645,7 +717,9 @@ impl ClientChunk {
                     let id = data
                         .block_ids
                         .as_ref()
-                        .map(|ids| ids[(ChunkOffset { x, y, z }).as_padded_index()])
+                        .map(|ids| {
+                            ids[(ChunkOffset { x, y, z }).as_padded_index()].load_block_relaxed()
+                        })
                         .unwrap_or(BlockId(0));
                     let blocks_light = block_types.propagates_light(id);
                     let blocks_weather = block_types.propagates_weather(id);
@@ -671,7 +745,7 @@ impl ClientChunk {
             .read()
             .block_ids
             .as_deref()
-            .map(|x| x[offset.as_padded_index()])
+            .map(|x| x[offset.as_padded_index()].load_block_relaxed())
             .unwrap_or(BlockId(0))
     }
     pub(crate) fn get_single_with_extended_data(
@@ -683,7 +757,7 @@ impl ClientChunk {
             .read()
             .block_ids
             .as_deref()
-            .map(|x| x[offset.as_padded_index()])
+            .map(|x| x[offset.as_padded_index()].load_block_relaxed())
             .unwrap_or(BlockId(0));
         let ext_data = self
             .chunk_data
@@ -1174,6 +1248,8 @@ impl ChunkManager {
     }
 
     // Returns the number of additional chunks below the given chunk that need lighting updates.
+    // if None, we statically know that neighbors don't need to be updated. This uses a conservative
+    // heuristic
     pub(crate) async fn insert_or_update(
         &self,
         client_state: &ClientState,
@@ -1181,38 +1257,44 @@ impl ChunkManager {
         block_ids: &[u32; CHUNK_VOLUME],
         ced: Vec<ClientExtendedData>,
         block_types: &ClientBlockTypeManager,
-    ) -> Result<usize> {
+    ) -> Result<Option<usize>> {
         self.handle_mapchunk_text(client_state, coord, &ced).await;
         let mut light_column = self
             .light_columns
             .entry((coord.x, coord.z))
             .or_insert_with(ChunkColumn::empty);
-        let (light_occlusion, weather_occlusion) = match self.chunks.entry(coord) {
-            dashmap::Entry::Occupied(chunk_entry) => {
-                client_state.world_audio.lock().await.remove_chunk(coord);
-                tokio::task::block_in_place(|| {
-                    chunk_entry
-                        .get()
-                        .update_from(coord, block_ids, ced, block_types)
-                })?
-            }
-            dashmap::Entry::Vacant(x) => {
-                let (chunk, light_occlusion, weather_occlusion) =
-                    ClientChunk::from_proto(coord, block_ids, ced, block_types)?;
-                light_column.value_mut().insert_empty(coord.y);
-                x.insert(Arc::new(chunk));
-                (light_occlusion, weather_occlusion)
-            }
-        };
+        let (light_occlusion, weather_occlusion, needs_light_propagation) =
+            match self.chunks.entry(coord) {
+                dashmap::Entry::Occupied(chunk_entry) => {
+                    client_state.world_audio.lock().await.remove_chunk(coord);
+                    let (lights, wx) = tokio::task::block_in_place(|| {
+                        chunk_entry
+                            .get()
+                            .update_from(coord, block_ids, ced, block_types)
+                    })?;
+                    (lights, wx, true)
+                }
+                dashmap::Entry::Vacant(x) => {
+                    let (chunk, light_occlusion, weather_occlusion, had_block_ids) =
+                        ClientChunk::from_proto(coord, block_ids, ced, block_types)?;
+                    light_column.value_mut().insert_empty(coord.y);
+                    x.insert(Arc::new(chunk));
+                    (light_occlusion, weather_occlusion, had_block_ids)
+                }
+            };
         self.handle_mapchunk_audio(client_state, coord, block_ids)
             .await;
 
-        let mut occ_cursor = light_column.cursor_into(coord.y);
-        *occ_cursor.current_light_occlusion_mut() = light_occlusion;
-        *occ_cursor.current_weather_occlusion_mut() = weather_occlusion;
-        occ_cursor.mark_valid();
-        let extra_chunks = occ_cursor.propagate_occlusion();
-        Ok(extra_chunks)
+        if needs_light_propagation {
+            let mut occ_cursor = light_column.cursor_into(coord.y);
+            *occ_cursor.current_light_occlusion_mut() = light_occlusion;
+            *occ_cursor.current_weather_occlusion_mut() = weather_occlusion;
+            occ_cursor.mark_valid();
+            let extra_chunks = occ_cursor.propagate_occlusion();
+            Ok(Some(extra_chunks))
+        } else {
+            Ok(None)
+        }
     }
 
     pub(crate) fn apply_delta_batch(
@@ -1237,6 +1319,7 @@ impl ChunkManager {
                 continue;
             };
             let chunk_coord = block_coord.chunk();
+
             let extra_chunks = match self.chunks.get(&chunk_coord) {
                 Some(x) => {
                     if !x.apply_delta(update)? {
@@ -1269,6 +1352,9 @@ impl ChunkManager {
                 for i in -1..=1 {
                     for j in (-1 - extra_chunks)..=1 {
                         for k in -1..=1 {
+                            if i == 0 && j == 0 && k == 0 {
+                                continue;
+                            }
                             if let Some(neighbor) = chunk.try_delta(i, j, k) {
                                 needs_remesh.insert(neighbor);
                             }
@@ -1309,31 +1395,28 @@ impl ChunkManager {
                         if let Some(chunk) = self.chunks.get(&delta) {
                             if i != 0 || j != 0 || k != 0 {
                                 result.neighbors[(k + 1) as usize][(j + 1) as usize]
-                                    [(i + 1) as usize]
-                                    .0 = true;
-                                result.neighbors[(k + 1) as usize][(j + 1) as usize]
-                                    [(i + 1) as usize]
-                                    .1
-                                    .copy_from_slice(chunk.chunk_data().block_ids());
+                                    [(i + 1) as usize] =
+                                    match chunk.chunk_data().block_ids().cloned() {
+                                        Some(x) => MaybeNeighborBuffer::Data(x),
+                                        None => MaybeNeighborBuffer::Zeros,
+                                    };
                             }
                         } else {
                             result.neighbors[(k + 1) as usize][(j + 1) as usize]
-                                [(i + 1) as usize]
-                                .0 = false;
+                                [(i + 1) as usize] = MaybeNeighborBuffer::NotLoaded;
                         }
 
                         if let Some(light_column) = light_column.as_ref() {
-                            let Occlusions { light, weather, .. } = light_column
-                                .get_incoming_light_and_weather(delta.y)
-                                .unwrap_or(Occlusions::zero());
+                            let Occlusions { light, weather, .. } =
+                                light_column.get_incoming_light_and_weather(delta.y);
                             result.inbound_lights[(k + 1) as usize][(j + 1) as usize]
                                 [(i + 1) as usize] = light;
                             result.inbound_weather[(k + 1) as usize][(j + 1) as usize]
                                 [(i + 1) as usize] = weather;
                         }
                     } else {
-                        result.neighbors[(k + 1) as usize][(j + 1) as usize][(i + 1) as usize].0 =
-                            false;
+                        result.neighbors[(k + 1) as usize][(j + 1) as usize][(i + 1) as usize] =
+                            MaybeNeighborBuffer::NotLoaded;
                     }
                 }
             }
@@ -1566,30 +1649,52 @@ enum ChunkNeighborOutcome {
     DontMesh,
 }
 
-struct ChunkWithEdgesBuffer(bool, Box<[BlockId; PADDED_CHUNK_VOLUME]>);
+pub(crate) enum MaybeNeighborBuffer {
+    NotLoaded,
+    Zeros,
+    Data(Arc<[AtomicU32; PADDED_CHUNK_VOLUME]>),
+}
+pub(crate) enum MaybeNeighborSlice<'a> {
+    NotLoaded,
+    Zeros,
+    Data(&'a [AtomicU32; PADDED_CHUNK_VOLUME]),
+}
+impl<'a> MaybeNeighborBuffer {
+    fn as_slice(&'a self) -> MaybeNeighborSlice<'a> {
+        match self {
+            MaybeNeighborBuffer::NotLoaded => MaybeNeighborSlice::NotLoaded,
+            MaybeNeighborBuffer::Zeros => MaybeNeighborSlice::Zeros,
+            MaybeNeighborBuffer::Data(x) => MaybeNeighborSlice::Data(x.deref()),
+        }
+    }
+}
+impl<'a> MaybeNeighborSlice<'a> {
+    #[inline(always)]
+    pub(crate) fn get(&self, coord: impl ChunkOffsetForOcclusionExt) -> BlockId {
+        match self {
+            MaybeNeighborSlice::NotLoaded => UNLOADED_CHUNK_BLOCK_ID,
+            MaybeNeighborSlice::Zeros => AIR_ID,
+            MaybeNeighborSlice::Data(x) => x[coord.as_padded_index()].load_block_relaxed(),
+        }
+    }
+}
 
 pub(crate) struct FastChunkNeighbors {
     outcome: ChunkNeighborOutcome,
     center: Option<Arc<ClientChunk>>,
-    neighbors: [[[ChunkWithEdgesBuffer; 3]; 3]; 3],
+    neighbors: [[[MaybeNeighborBuffer; 3]; 3]; 3],
     inbound_lights: [[[OcclusionField; 3]; 3]; 3],
     inbound_weather: [[[OcclusionField; 3]; 3]; 3],
 }
 impl FastChunkNeighbors {
-    pub(crate) fn get(
-        &self,
-        coord_xyz: (i32, i32, i32),
-    ) -> Option<&[BlockId; PADDED_CHUNK_VOLUME]> {
+    #[inline(always)]
+    pub(crate) fn get(&self, coord_xyz: (i32, i32, i32)) -> MaybeNeighborSlice<'_> {
         assert!((-1..=1).contains(&coord_xyz.0));
         assert!((-1..=1).contains(&coord_xyz.1));
         assert!((-1..=1).contains(&coord_xyz.2));
-        let chunk = &self.neighbors[(coord_xyz.2 + 1) as usize][(coord_xyz.1 + 1) as usize]
-            [(coord_xyz.0 + 1) as usize];
-        if chunk.0 {
-            Some(&chunk.1)
-        } else {
-            None
-        }
+        self.neighbors[(coord_xyz.2 + 1) as usize][(coord_xyz.1 + 1) as usize]
+            [(coord_xyz.0 + 1) as usize]
+            .as_slice()
     }
     pub(crate) fn center(&self) -> Option<&ClientChunk> {
         self.center.as_deref()
@@ -1620,9 +1725,7 @@ impl Default for FastChunkNeighbors {
         Self {
             center: None,
             neighbors: std::array::from_fn(|_| {
-                std::array::from_fn(|_| {
-                    std::array::from_fn(|_| ChunkWithEdgesBuffer(false, bytemuck::zeroed_box()))
-                })
+                std::array::from_fn(|_| std::array::from_fn(|_| MaybeNeighborBuffer::NotLoaded))
             }),
             inbound_lights: std::array::from_fn(|_| {
                 std::array::from_fn(|_| std::array::from_fn(|_| OcclusionField::zero()))
@@ -1641,7 +1744,7 @@ pub(crate) mod minimap {
     use anyhow::Result;
     use itertools::Itertools;
     use perovskite_core::{
-        block_id::BlockId,
+        block_id::{AtomicBlockIdExt, BlockId},
         constants::{CHUNK_SIZE, CHUNK_SIZE_I32},
         coordinates::{BlockCoordinate, ChunkCoordinate, ChunkOffsetForOcclusionExt},
         vertical_occlusion::OcclusionField,
@@ -1658,6 +1761,7 @@ pub(crate) mod minimap {
         vulkan::{TexWithCachedDescriptorSet, Texture2DHolder, VulkanContext},
     };
 
+    #[allow(dead_code)]
     pub(crate) struct Minimap {
         /// The X/Z coordinate of the bottom-left-most column in this minimap, given
         /// as blocks, not chunks. However, for now it's chunk-aligned, i.e. divisible by
@@ -1814,14 +1918,16 @@ pub(crate) mod minimap {
                                 let src_start = (i, 0, j).as_padded_index();
                                 let src_end = src_start + CHUNK_SIZE;
 
-                                for (y, id) in
-                                    cd.block_ids()[src_start..src_end].iter().enumerate().rev()
-                                {
-                                    if *id != BlockId::AIR {
-                                        local_occupancy.set(i as usize, j as usize, true);
-                                        scratchpad.blocks[dst_idx] = *id;
-                                        scratchpad.heightmap[dst_idx] = y_base + (y as i32);
-                                        break;
+                                if let Some(ids) = cd.block_ids() {
+                                    for (y, id) in ids[src_start..src_end].iter().enumerate().rev()
+                                    {
+                                        let id = id.load_block_relaxed();
+                                        if id != BlockId::AIR {
+                                            local_occupancy.set(i as usize, j as usize, true);
+                                            scratchpad.blocks[dst_idx] = id;
+                                            scratchpad.heightmap[dst_idx] = y_base + (y as i32);
+                                            break;
+                                        }
                                     }
                                 }
                             }
@@ -1997,10 +2103,6 @@ pub(crate) mod minimap {
                 tokio::task::spawn(worker_clone.run_minimap_worker())
             };
             (worker, handle)
-        }
-
-        pub fn request_rebuild(&self) {
-            self.notify.notify_waiters();
         }
 
         pub fn cancel(&self) {

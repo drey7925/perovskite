@@ -10,6 +10,11 @@ pub struct DefaultGameSettings {
     pub spawn_location: (f64, f64, f64),
     pub enable_test_snow_timer: bool,
     /// Use the experimental AI-authored mapgen from `perovskite_ai_mapgen` instead of the default handwritten mapgen.
+    /// Not fully ready, but looks cool already.
+    ///
+    /// Note that this feature was essentially written by Gemini Neon from a fairly vague prompt (write a new mapgen, consider
+    /// a geologically informed structure), so it represents agent-driven initiative rather than human design. If you feel
+    /// strongly
     pub use_ai_mapgen: bool,
 }
 

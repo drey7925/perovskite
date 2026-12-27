@@ -56,6 +56,10 @@ impl ChunkNeighbors {
         Some(block)
     }
 
+    pub fn is_complete(&self) -> bool {
+        self.presence_bitmap == 0x7ffffff
+    }
+
     fn neighbor_index(cx: i32, cz: i32, cy: i32) -> i32 {
         (cx + 1) * 9 + (cz + 1) * 3 + (cy + 1)
     }
@@ -124,6 +128,7 @@ struct NeighborChunkProxy<'a> {
     y_start: i32,
 }
 impl ChunkBuffer for NeighborChunkProxy<'_> {
+    type Storage = BlockId;
     fn get(&self, offset: ChunkOffset) -> BlockId {
         let index = (
             offset.x as i32 + self.base_offset.0,
@@ -245,9 +250,8 @@ pub(super) fn build_neighbors<S: SyncBackend, L: SyncBackend>(
                                             neighbor_coord
                                         )
                                     })?;
-                                let Occlusions { light, weather, .. } = light_column
-                                    .get_incoming_light_and_weather(neighbor_coord.y)
-                                    .unwrap_or(Occlusions::zero());
+                                let Occlusions { light, weather, .. } =
+                                    light_column.get_incoming_light_and_weather(neighbor_coord.y);
 
                                 for x_fine in x_fine_range.clone().into_iter() {
                                     for z_fine in z_fine_range.clone().into_iter() {

@@ -1,13 +1,15 @@
 use std::{
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU32, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
 };
 
 use crate::client_state::{
-    block_types::ClientBlockTypeManager, chunk::FastChunkNeighbors, ClientState,
+    block_types::ClientBlockTypeManager,
+    chunk::{FastChunkNeighbors, MaybeNeighborSlice, ZERO_CHUNK},
+    ClientState,
 };
 use anyhow::{Context, Result};
 use cgmath::InnerSpace;
@@ -16,7 +18,7 @@ pub(crate) use perovskite_core::vertical_occlusion::{
     propagate_light_and_occlusion, LightScratchpad, NeighborBuffer, OcclusionField,
 };
 use perovskite_core::{
-    block_id::special_block_defs::UNLOADED_CHUNK_BLOCK_ID,
+    block_id::AtomicBlockIdExt,
     constants::{CHUNK_BITS, CHUNK_SIZE_I32, PADDED_CHUNK_OFFSET, PADDED_CHUNK_VOLUME},
     coordinates::{ChunkCoordinate, ChunkOffset, ChunkOffsetForOcclusionExt},
 };
@@ -25,6 +27,9 @@ use perovskite_core::{constants::CHUNK_MASK, vertical_occlusion::ChunkBuffer};
 use rustc_hash::FxHashSet;
 use tokio_util::sync::CancellationToken;
 use tracy_client::{plot, span};
+
+#[allow(unused)]
+pub(crate) const NEIGHBOR_BUFFER_POISON: u32 = 0xb1b1b1b1;
 
 // Responsible for reconciling a chunk with data from other nearby chunks (e.g. lighting, neighbor calculations)
 pub(crate) struct NeighborPropagator {
@@ -350,14 +355,16 @@ pub fn test_div_euclid() {
 }
 
 #[derive(Clone, Copy)]
-struct PaddedChunkBuffer<'a>(&'a [BlockId; PADDED_CHUNK_VOLUME]);
+struct PaddedChunkBuffer<'a>(&'a [AtomicU32; PADDED_CHUNK_VOLUME]);
 
 impl ChunkBuffer for PaddedChunkBuffer<'_> {
+    type Storage = AtomicU32;
+
     fn get(&self, offset: ChunkOffset) -> BlockId {
-        self.0[offset.as_padded_index()]
+        self.0[offset.as_padded_index()].load_block_relaxed()
     }
 
-    fn vertical_slice(&self, x: u8, z: u8) -> &[BlockId] {
+    fn vertical_slice(&self, x: u8, z: u8) -> &[AtomicU32] {
         let min_offset = ChunkOffset::new(x, 0, z).as_padded_index();
         let max_offset = min_offset + CHUNK_SIZE;
         // https://github.com/rust-lang/rust/issues/90091 would be nice once stabilized
@@ -379,7 +386,11 @@ impl<'a> NeighborBuffer for FcnWithCenter<'a> {
         if dx == 0 && dy == 0 && dz == 0 {
             Some(self.center)
         } else {
-            self.neighbors.get((dx, dy, dz)).map(PaddedChunkBuffer)
+            match self.neighbors.get((dx, dy, dz)) {
+                MaybeNeighborSlice::Data(chunk_data) => Some(PaddedChunkBuffer(chunk_data)),
+                MaybeNeighborSlice::Zeros => Some(PaddedChunkBuffer(&ZERO_CHUNK)),
+                _ => None,
+            }
         }
     }
 
@@ -415,7 +426,7 @@ pub(crate) fn propagate_neighbor_data(
     }
 
     let center_ids_mut = current_chunk
-        .block_ids_mut()
+        .block_ids()
         .context("Mutable block IDs should be non-empty because the chunk is not all air")?;
 
     {
@@ -430,8 +441,6 @@ pub(crate) fn propagate_neighbor_data(
                         && (0..CHK_SIZE_I32).contains(&z)
                     {
                         // This isn't a neighbor, and we don't need to fill it in (it's already present)
-                        // Note: This check is important for deadlock safety - if we try to do the lookup, we'll fail to
-                        // get the read lock because buf already has a write lock. It is not merely an optimization
                         continue;
                     }
                     let neighbor = neighbors
@@ -440,22 +449,18 @@ pub(crate) fn propagate_neighbor_data(
                             div_euclid_chk_i32(y),
                             div_euclid_chk_i32(z),
                         ))
-                        .map(|block_ids| {
-                            block_ids[ChunkOffset {
-                                x: rem_euclid_chk_u8(x),
-                                y: rem_euclid_chk_u8(y),
-                                z: rem_euclid_chk_u8(z),
-                            }
-                            .as_padded_index()]
-                        })
-                        .unwrap_or(UNLOADED_CHUNK_BLOCK_ID);
-                    center_ids_mut[(x, y, z).as_padded_index()] = neighbor;
+                        .get(ChunkOffset {
+                            x: rem_euclid_chk_u8(x),
+                            y: rem_euclid_chk_u8(y),
+                            z: rem_euclid_chk_u8(z),
+                        });
+                    center_ids_mut[(x, y, z).as_padded_index()].store_block_relaxed(neighbor);
                 }
             }
         }
         if center_ids_mut
             .iter()
-            .all(|&x| block_manager.is_solid_opaque(x))
+            .all(|x| block_manager.is_solid_opaque(x.load_block_relaxed()))
         {
             current_chunk.set_state(crate::client_state::chunk::ChunkRenderState::NoRender);
             return Ok(false);

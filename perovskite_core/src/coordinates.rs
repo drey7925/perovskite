@@ -269,6 +269,10 @@ impl ChunkCoordinate {
         result
     }
 
+    pub const fn new_unchecked(x: i32, y: i32, z: i32) -> Self {
+        Self { x, y, z }
+    }
+
     pub fn try_new(x: i32, y: i32, z: i32) -> Option<Self> {
         let result = Self { x, y, z };
         if result.is_in_bounds() {

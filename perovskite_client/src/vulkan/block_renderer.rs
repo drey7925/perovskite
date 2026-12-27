@@ -20,11 +20,13 @@ use std::fmt::Debug;
 use arc_swap::ArcSwap;
 use cgmath::num_traits::Num;
 use cgmath::{vec3, ElementWise, Matrix4, Vector2, Vector3, Zero};
+use perovskite_core::block_id::special_block_defs::AIR_ID;
+use perovskite_core::block_id::AtomicBlockIdExt;
 use perovskite_core::constants::{
     CHUNK_SIZE_U8, GENERATED_TEXTURE_CATEGORY_SOLID_FROM_CSS, PADDED_CHUNK_VOLUME,
 };
 use perovskite_core::coordinates::ChunkOffsetForOcclusionExt;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use perovskite_core::protocol::blocks::block_type_def::{PhysicsInfo, RenderInfo};
@@ -42,7 +44,7 @@ use texture_packer::Rect;
 use super::{RectF32, VkAllocator};
 use crate::client_state::block_types::ClientBlockTypeManager;
 use crate::client_state::chunk::{
-    ChunkDataView, LockedChunkDataView, MeshVectorReclaim, RECLAIMERS,
+    LockedChunkDataView, LockedNonEmptyChunkDataView, MeshVectorReclaim, RECLAIMERS,
 };
 use crate::client_state::settings::GameSettings;
 use crate::client_state::ClientState;
@@ -381,10 +383,9 @@ pub(crate) struct VkChunkVertexDataGpu {
 
 static RAYTRACE_CHUNK_VERSION_COUNTER: AtomicUsize = AtomicUsize::new(1);
 
-#[derive(Clone)]
 pub(crate) struct VkChunkRaytraceData {
-    // Only Some if we overrode anything
-    pub(crate) blocks: Option<Box<[u32; PADDED_CHUNK_VOLUME]>>,
+    // Either shared with the base data, or an independent Arc if we overrode anything
+    pub(crate) blocks: Arc<[AtomicU32; PADDED_CHUNK_VOLUME]>,
     // May only be used for debugging, still TBD. Small enough to keep for now
     pub(crate) _version: usize,
 }
@@ -713,34 +714,44 @@ impl BlockRenderer {
 
     pub(crate) fn build_raytrace_data(
         &self,
-        block_ids: &[BlockId; PADDED_CHUNK_VOLUME],
+        block_ids: Option<&Arc<[AtomicU32; PADDED_CHUNK_VOLUME]>>,
     ) -> Option<VkChunkRaytraceData> {
         let _span = span!("build_raytrace_data");
 
+        let Some(block_ids) = block_ids else {
+            return None;
+        };
+
         if !block_ids
             .iter()
-            .any(|x| self.block_defs.is_raytrace_present(*x))
+            .any(|x| self.block_defs.is_raytrace_present(x.load_block_relaxed()))
         {
             return None;
         }
 
         let max_block_id = ((self.raytrace_control_ssbo.len() as u32) << 12) - 1;
 
-        let blocks = if block_ids
-            .iter()
-            .any(|x| x.0 > max_block_id || !self.block_defs.is_raytrace_present(*x))
-        {
-            Some(Box::new(block_ids.map(|x| {
-                if x.0 > max_block_id {
-                    0
-                } else if !self.block_defs.is_raytrace_present(x) {
-                    0
+        let blocks = if block_ids.iter().any(|x| {
+            x.load(Ordering::Relaxed) > max_block_id
+                || !self.block_defs.is_raytrace_present(x.load_block_relaxed())
+        }) {
+            let deep_cloned: Arc<[AtomicU32; PADDED_CHUNK_VOLUME]> = bytemuck::zeroed_arc();
+
+            for (idx, val) in block_ids.iter().enumerate() {
+                let block = val.load_block_relaxed();
+                let new = if block.0 > max_block_id {
+                    AIR_ID
+                } else if !self.block_defs.is_raytrace_present(block) {
+                    AIR_ID
                 } else {
-                    x.0
-                }
-            })))
+                    block
+                };
+                deep_cloned[idx].store_block_relaxed(new);
+            }
+            deep_cloned
         } else {
-            None
+            // shallow arc clone
+            block_ids.clone()
         };
         Some(VkChunkRaytraceData {
             blocks,
@@ -754,10 +765,18 @@ impl BlockRenderer {
     ) -> Result<VkChunkVertexDataCpu> {
         let _span = span!("meshing");
 
+        let Some(chunk_data) = chunk_data.maybe_nonempty() else {
+            return Ok(VkChunkVertexDataCpu {
+                draw_buffers: enum_map! {
+                    _ => None,
+                },
+            });
+        };
+
         Ok(VkChunkVertexDataCpu {
             draw_buffers: enum_map! {
                 CubeDrawStep::OpaqueSimple => self.mesh_chunk_subpass(
-                    chunk_data,
+                    &chunk_data,
                     |id| self.block_types().is_opaque_nonspecular(id),
                     |block, neighbor| {
                         if self.block_defs.is_solid_opaque(neighbor) {
@@ -776,7 +795,7 @@ impl BlockRenderer {
                     &RECLAIMERS[CubeDrawStep::OpaqueSimple],
                 ),
                 CubeDrawStep::OpaqueSpecular => self.mesh_chunk_subpass(
-                    chunk_data,
+                    &chunk_data,
                     |id| self.block_types().is_opaque_specular(id),
                     |block, neighbor| {
                         if self.block_defs.is_solid_opaque(neighbor) {
@@ -795,7 +814,7 @@ impl BlockRenderer {
                     &RECLAIMERS[CubeDrawStep::OpaqueSpecular],
                 ),
                 CubeDrawStep::Transparent => self.mesh_chunk_subpass(
-                    chunk_data,
+                    &chunk_data,
                     |block| self.block_defs.is_transparent_render(block),
                     |block, neighbor| {
                         block.equals_ignore_variant(neighbor)
@@ -804,7 +823,7 @@ impl BlockRenderer {
                     &RECLAIMERS[CubeDrawStep::Transparent],
                 ),
                 CubeDrawStep::Translucent => self.mesh_chunk_subpass(
-                    chunk_data,
+                    &chunk_data,
                     |block| self.block_defs.is_translucent_render(block),
                     |block, neighbor| {
                         block.equals_ignore_variant(neighbor)
@@ -813,14 +832,14 @@ impl BlockRenderer {
                     &RECLAIMERS[CubeDrawStep::Translucent],
                 ),
                 CubeDrawStep::RaytraceFallback => self.mesh_chunk_subpass(
-                    chunk_data,
+                    &chunk_data,
                     |block| self.block_defs.is_raytrace_fallback_render(block),
                     |_, _| false,
                     &RECLAIMERS[CubeDrawStep::RaytraceFallback],
                 ),
                 // transparent_with_specular also includes translucent having specular
                 CubeDrawStep::TransparentSpecular => self.mesh_chunk_subpass(
-                    chunk_data,
+                    &chunk_data,
                     |block| self.block_defs.is_transparent_with_specular(block),
                     |block, neighbor| {
                         block.equals_ignore_variant(neighbor)
@@ -834,7 +853,7 @@ impl BlockRenderer {
 
     pub(crate) fn mesh_chunk_subpass<F, G>(
         &self,
-        chunk_data: &LockedChunkDataView,
+        chunk_data: &LockedNonEmptyChunkDataView,
         // closure taking a block and returning whether this subpass should render it
         include_block_when: F,
         // closure taking a block and its neighbor, and returning whether we should render the face of our block that faces the given neighbor
@@ -888,7 +907,7 @@ impl BlockRenderer {
         block: &BlockTypeDef,
         id: BlockId,
         offset: ChunkOffset,
-        chunk_data: &impl ChunkDataView,
+        chunk_data: &LockedNonEmptyChunkDataView,
         vtx: &mut Vec<CubeGeometryVertex>,
         idx: &mut Vec<u32>,
         suppress_face_when: &G,
@@ -927,7 +946,7 @@ impl BlockRenderer {
         &self,
         id: BlockId,
         offset: ChunkOffset,
-        chunk_data: &impl ChunkDataView,
+        chunk_data: &LockedNonEmptyChunkDataView,
         vtx: &mut Vec<CubeGeometryVertex>,
         idx: &mut Vec<u32>,
         render_info: &CubeRenderInfo,
@@ -974,7 +993,7 @@ impl BlockRenderer {
         offset: ChunkOffset,
         suppress_face_when: F,
         id: BlockId,
-        chunk_data: &impl ChunkDataView,
+        chunk_data: &LockedNonEmptyChunkDataView,
         pos: Vector3<f32>,
         textures: [FlaggedRectF32; 6],
         vtx: &mut Vec<CubeGeometryVertex>,
@@ -990,7 +1009,12 @@ impl BlockRenderer {
                 offset.z as i8 + n_z,
             )
                 .as_padded_index();
-            if e.force_face(i) || !suppress_face_when(id, chunk_data.block_ids()[neighbor_index]) {
+            if e.force_face(i)
+                || !suppress_face_when(
+                    id,
+                    chunk_data.block_ids()[neighbor_index].load_block_relaxed(),
+                )
+            {
                 emit_cube_face_vk(
                     pos,
                     textures[i],
@@ -1013,7 +1037,7 @@ impl BlockRenderer {
         _block: &BlockTypeDef,
         id: BlockId,
         offset: ChunkOffset,
-        chunk_data: &impl ChunkDataView,
+        chunk_data: &LockedNonEmptyChunkDataView,
         vtx: &mut Vec<CubeGeometryVertex>,
         idx: &mut Vec<u32>,
         plantlike_render_info: &blocks_proto::PlantLikeRenderInfo,
@@ -1048,7 +1072,7 @@ impl BlockRenderer {
         _block: &BlockTypeDef,
         id: BlockId,
         offset: ChunkOffset,
-        chunk_data: &impl ChunkDataView,
+        chunk_data: &LockedNonEmptyChunkDataView,
         vtx: &mut Vec<CubeGeometryVertex>,
         idx: &mut Vec<u32>,
         _render_info: &AxisAlignedBoxes,
@@ -1135,7 +1159,7 @@ impl BlockRenderer {
         &self,
         id: BlockId,
         offset: ChunkOffset,
-        chunk_data: &impl ChunkDataView,
+        chunk_data: &LockedNonEmptyChunkDataView,
     ) -> u32 {
         let mut bits = 0;
         for (i, (dx, dy, dz)) in render_selector::NEIGHBOR_OFFSETS.iter().enumerate() {
@@ -1145,7 +1169,7 @@ impl BlockRenderer {
                 offset.z as i8 + dz,
             )
                 .as_padded_index();
-            let neighbor = chunk_data.block_ids()[neighbor_index];
+            let neighbor = chunk_data.block_ids()[neighbor_index].load_block_relaxed();
             if self.block_defs.neighbor_present_for_selector(id, neighbor) {
                 bits |= render_selector::NEIGHBOR_XPLUS << i;
             }
@@ -1153,8 +1177,9 @@ impl BlockRenderer {
         bits
     }
 
-    fn get_block_id(&self, ids: &[BlockId; PADDED_CHUNK_VOLUME], coord: ChunkOffset) -> BlockId {
-        ids[coord.as_padded_index()]
+    #[inline]
+    fn get_block_id(&self, ids: &[AtomicU32; PADDED_CHUNK_VOLUME], coord: ChunkOffset) -> BlockId {
+        ids[coord.as_padded_index()].load_block_relaxed()
     }
 
     pub(crate) fn make_pointee_cube(
@@ -1479,14 +1504,15 @@ fn variant_to_height(variant: u16) -> f32 {
 }
 
 fn build_liquid_cube_extents(
-    chunk_data: &impl ChunkDataView,
+    chunk_data: &LockedNonEmptyChunkDataView,
     offset: ChunkOffset,
     id: BlockId,
 ) -> CubeExtents {
     let variant = id.variant();
     let neighbor_variant = |offset: ChunkOffset, dx: i8, dz: i8| -> u16 {
         let (x, z) = (offset.x as i8 + dx, offset.z as i8 + dz);
-        let neighbor = chunk_data.block_ids()[(x, offset.y as i8, z).as_padded_index()];
+        let neighbor =
+            chunk_data.block_ids()[(x, offset.y as i8, z).as_padded_index()].load_block_relaxed();
         if neighbor.equals_ignore_variant(id) {
             neighbor.variant()
         } else {

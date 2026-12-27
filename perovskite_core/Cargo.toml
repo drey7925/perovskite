@@ -11,7 +11,7 @@ repository = "https://github.com/drey7925/perovskite"
 anyhow = { version = "1", features = ["backtrace"] }
 argon2 = "0.5.3"
 bitvec = "1.0.1"
-bytemuck = { version = "1.24.0", features = [
+bytemuck = { version = "1.25.2", features = [
     "derive",
     "min_const_generics",
     "extern_crate_alloc",

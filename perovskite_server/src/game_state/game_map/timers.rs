@@ -444,18 +444,8 @@ impl GameMapTimer {
                                 continue;
                             }
                         };
-                        let upper_occlusion = col
-                            .get_incoming_light_and_weather(upper_y)
-                            .unwrap_or_else(|| {
-                                log::warn!("Had chunk but missing occlusion for {:?}", upper_coord);
-                                Occlusions::zero()
-                            });
-                        let lower_occlusion = col
-                            .get_incoming_light_and_weather(lower_y)
-                            .unwrap_or_else(|| {
-                                log::warn!("Had chunk but missing occlusion for {:?}", lower_coord);
-                                Occlusions::zero()
-                            });
+                        let upper_occlusion = col.get_incoming_light_and_weather(upper_y);
+                        let lower_occlusion = col.get_incoming_light_and_weather(lower_y);
                         let passed_block_presence = self.settings.ignore_block_type_presence_check
                             || self.settings.block_types.iter().any(|x| {
                                 upper_chunk

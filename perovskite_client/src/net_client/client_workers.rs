@@ -869,13 +869,16 @@ impl InboundContext {
                 tokio::task::block_in_place(|| {
                     self.enqueue_for_nprop(coord);
 
-                    for i in -1..=1 {
-                        // this loop is almost certainly wrong, but I can't actually cause the bug
-                        // during playtesting. TODO fix.
-                        for j in (-1 - extra_chunks as i32)..=1 {
-                            for k in -1..=1 {
-                                if let Some(neighbor) = coord.try_delta(i, j, k) {
-                                    self.enqueue_for_nprop(neighbor);
+                    if let Some(extra) = extra_chunks {
+                        for i in -1..=1 {
+                            for j in (-1 - extra as i32)..=1 {
+                                for k in -1..=1 {
+                                    if i == 0 && j == 0 && k == 0 {
+                                        continue;
+                                    }
+                                    if let Some(neighbor) = coord.try_delta(i, j, k) {
+                                        self.enqueue_for_nprop(neighbor);
+                                    }
                                 }
                             }
                         }
@@ -1038,8 +1041,7 @@ impl InboundContext {
                     coord.y as f64 * CHUNK_SIZE_F64 + HALF_CHUNK,
                     coord.z as f64 * CHUNK_SIZE_F64 + HALF_CHUNK,
                 );
-                // This is 48, not three chunks. This is intentional.
-                (base - current_position).magnitude2() < (48.0 * 48.0)
+                (base - current_position).magnitude2() < (96.0 * 96.0)
             };
 
             for &coord in priority_remesh.iter() {

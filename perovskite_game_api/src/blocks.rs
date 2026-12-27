@@ -1474,7 +1474,10 @@ impl BulkUpdateCallback for LiquidPropagator {
         neighbors: Option<&ChunkNeighbors>,
         _lights: Option<&perovskite_core::vertical_occlusion::LightScratchpad>,
     ) -> Result<()> {
-        let neighbors = neighbors.unwrap();
+        let neighbors = neighbors.expect("Missing neighbor for liquid propagator");
+        if !neighbors.is_complete() {
+            return Ok(());
+        }
         for liquid_type in self.liquids.iter() {
             for x in 0..CHUNK_SIZE_U8 {
                 for z in 0..CHUNK_SIZE_U8 {

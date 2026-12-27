@@ -33,18 +33,18 @@ fn light_column_basic_test() {
     // 2 additional chunks
     assert_eq!(cursor.propagate_occlusion(), 2);
 
-    assert_eq!(col.get_incoming_light(8), None);
-    assert_eq!(col.get_incoming_light(7), Some(OcclusionField::all_on()));
-    assert_eq!(
-        col.get_incoming_light(5),
-        Some(OcclusionField::all_on() & !lf(1))
-    );
+    assert_eq!(col.get_incoming_light(8), OcclusionField::all_on());
+    assert_eq!(col.get_incoming_light(7), OcclusionField::all_on());
+    assert_eq!(col.get_incoming_light(5), OcclusionField::all_on() & !lf(1));
     assert_eq!(
         col.get_incoming_light(3),
-        Some(OcclusionField::all_on() & !(lf(1) | lf(2)))
+        OcclusionField::all_on() & !(lf(1) | lf(2))
     );
 
-    assert_eq!(col.get_incoming_light(1), None);
+    assert_eq!(
+        col.get_incoming_light(1),
+        OcclusionField::all_on() & !(lf(1) | lf(2) | lf(3))
+    );
     col.insert_empty(1);
     let mut cursor = col.cursor_into(1);
     *cursor.current_light_occlusion_mut() = lf(7);
@@ -53,7 +53,7 @@ fn light_column_basic_test() {
 
     assert_eq!(
         col.get_incoming_light(1),
-        Some(OcclusionField::all_on() & !(lf(1) | lf(2) | lf(3)))
+        OcclusionField::all_on() & !(lf(1) | lf(2) | lf(3))
     );
 }
 
@@ -88,18 +88,21 @@ fn weather_column_basic_test() {
     // 2 additional chunks
     assert_eq!(cursor.propagate_occlusion(), 2);
 
-    assert_eq!(col.get_incoming_weather(8), None);
-    assert_eq!(col.get_incoming_weather(7), Some(OcclusionField::all_on()));
+    assert_eq!(col.get_incoming_weather(8), OcclusionField::all_on());
+    assert_eq!(col.get_incoming_weather(7), OcclusionField::all_on());
     assert_eq!(
         col.get_incoming_weather(5),
-        Some(OcclusionField::all_on() & !lf(1))
+        OcclusionField::all_on() & !lf(1)
     );
     assert_eq!(
         col.get_incoming_weather(3),
-        Some(OcclusionField::all_on() & !(lf(1) | lf(2)))
+        OcclusionField::all_on() & !(lf(1) | lf(2))
     );
 
-    assert_eq!(col.get_incoming_weather(1), None);
+    assert_eq!(
+        col.get_incoming_weather(1),
+        OcclusionField::all_on() & !(lf(1) | lf(2) | lf(3))
+    );
     col.insert_empty(1);
     let mut cursor = col.cursor_into(1);
     *cursor.current_weather_occlusion_mut() = lf(7);
@@ -108,7 +111,12 @@ fn weather_column_basic_test() {
 
     assert_eq!(
         col.get_incoming_weather(1),
-        Some(OcclusionField::all_on() & !(lf(1) | lf(2) | lf(3)))
+        OcclusionField::all_on() & !(lf(1) | lf(2) | lf(3))
+    );
+
+    assert_eq!(
+        col.get_incoming_weather(-4),
+        OcclusionField::all_on() & !(lf(1) | lf(2) | lf(3) | lf(7))
     );
 }
 
@@ -128,7 +136,7 @@ fn loom_test_concurrently_insert_remove() {
     model_builder.check(move || {
         let mut col = ChunkColumn::<TestonlyLoomBackend>::empty();
 
-        assert_eq!(col.get_incoming_light(1), None);
+        assert_eq!(col.get_incoming_light(1), OcclusionField::all_on());
         col.insert_empty(1);
         col.cursor_into(1).mark_valid();
 
@@ -214,7 +222,7 @@ fn loom_test_concurrently_insert_remove() {
 
         assert_eq!(
             col.get_incoming_light(1),
-            Some(!(lf(1) | lf(3) | lf(5) | lf(7) | lf(8)))
+            !(lf(1) | lf(3) | lf(5) | lf(7) | lf(8))
         );
     });
 }
@@ -301,6 +309,8 @@ mod propagation_tests {
     struct SimpleChunkRef<'a>(&'a SimpleChunk);
 
     impl ChunkBuffer for SimpleChunkRef<'_> {
+        type Storage = BlockId;
+
         fn get(&self, offset: ChunkOffset) -> BlockId {
             self.0 .0[offset.as_index()]
         }
