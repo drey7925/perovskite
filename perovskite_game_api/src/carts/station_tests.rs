@@ -134,6 +134,7 @@ impl MapgenInterface for StationsForkMapgen {
 const FORK_STATION_BYTES: &[u8] = include_bytes!("testdata/station_fork.test_geometry");
 pub(crate) const FORK_STATION_ORIGIN: BlockCoordinate = BlockCoordinate::new(-16, -1, -64);
 pub(crate) const FORK_STATION_SIZE_X: i32 = 34;
+#[allow(dead_code)]
 pub(crate) const FORK_STATION_SIZE_Y: i32 = 6;
 pub(crate) const FORK_STATION_SIZE_Z: i32 = 128;
 
@@ -247,7 +248,6 @@ mod tests {
     use crate::test_support::{IsBlock, TestFixture};
     use googletest::prelude::*;
     use perovskite_core::coordinates::BlockCoordinate;
-    use perovskite_server::game_state::blocks::{ExtendedData, ProtoCompassDirection};
 
     /// Brings the stations_fork world up and verifies the mapgen placed a rail tile at
     /// (-2, 0, -65) — i.e. on the four-track main line, just past the station region.

@@ -26,6 +26,7 @@ use perovskite_core::constants::{
     CHUNK_SIZE_U8, GENERATED_TEXTURE_CATEGORY_SOLID_FROM_CSS, PADDED_CHUNK_VOLUME,
 };
 use perovskite_core::coordinates::ChunkOffsetForOcclusionExt;
+use perovskite_core::util::SharedPaddedChunkBuffer;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -385,7 +386,7 @@ static RAYTRACE_CHUNK_VERSION_COUNTER: AtomicUsize = AtomicUsize::new(1);
 
 pub(crate) struct VkChunkRaytraceData {
     // Either shared with the base data, or an independent Arc if we overrode anything
-    pub(crate) blocks: Arc<[AtomicU32; PADDED_CHUNK_VOLUME]>,
+    pub(crate) blocks: SharedPaddedChunkBuffer,
     // May only be used for debugging, still TBD. Small enough to keep for now
     pub(crate) _version: usize,
 }
@@ -714,7 +715,7 @@ impl BlockRenderer {
 
     pub(crate) fn build_raytrace_data(
         &self,
-        block_ids: Option<&Arc<[AtomicU32; PADDED_CHUNK_VOLUME]>>,
+        block_ids: Option<&SharedPaddedChunkBuffer>,
     ) -> Option<VkChunkRaytraceData> {
         let _span = span!("build_raytrace_data");
 
@@ -735,7 +736,7 @@ impl BlockRenderer {
             x.load(Ordering::Relaxed) > max_block_id
                 || !self.block_defs.is_raytrace_present(x.load_block_relaxed())
         }) {
-            let deep_cloned: Arc<[AtomicU32; PADDED_CHUNK_VOLUME]> = bytemuck::zeroed_arc();
+            let deep_cloned: SharedPaddedChunkBuffer = bytemuck::zeroed_arc();
 
             for (idx, val) in block_ids.iter().enumerate() {
                 let block = val.load_block_relaxed();

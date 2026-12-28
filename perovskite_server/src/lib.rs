@@ -28,11 +28,7 @@ pub mod network_server;
 pub mod server;
 
 use anyhow::Result;
-use bytemuck::Zeroable;
-use std::{
-    future::Future,
-    ops::{Deref, DerefMut},
-};
+use std::future::Future;
 use tokio::task::JoinHandle;
 
 #[cfg(tokio_unstable)]
@@ -53,22 +49,6 @@ where
     T::Output: Send + 'static,
 {
     Ok(tokio::task::spawn(task))
-}
-
-#[derive(Zeroable)]
-#[zeroable(bound = "T: Zeroable")]
-#[repr(align(64))]
-struct CachelineAligned<T>(T);
-impl<T> Deref for CachelineAligned<T> {
-    type Target = T;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-impl<T> DerefMut for CachelineAligned<T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
 }
 
 /// Internal token to statically prove that we're inside a tokio blocking region.

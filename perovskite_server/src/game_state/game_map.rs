@@ -40,11 +40,11 @@ use crate::{
     database::{GameDatabase, KeySpace},
     game_state::inventory::Inventory,
 };
-use crate::{run_handler, BlockingRegionToken, CachelineAligned};
+use crate::{run_handler, BlockingRegionToken};
 use perovskite_core::sync::{
     DefaultSyncBackend, GenericMutex, GenericRwLock, RwCondvar, SyncBackend,
 };
-use perovskite_core::util::AtomicInstant;
+use perovskite_core::util::{AtomicInstant, CachelineAligned};
 
 use super::blocks::BlockInteractionResult;
 use super::event::log_trace;
@@ -117,6 +117,11 @@ impl StorageIndex for PackedChunkIndex {
         self.0 as usize
     }
 }
+
+#[cfg(feature = "singleplayer-shared-buffers")]
+type ChunkStorageBuffer = perovskite_core::util::SharedPaddedChunkBuffer;
+#[cfg(not(feature = "singleplayer-shared-buffers"))]
+type ChunkStorageBuffer = Arc<CachelineAligned<[AtomicU32; CHUNK_VOLUME]>>;
 
 #[cfg(feature = "singleplayer-shared-buffers")]
 const STORAGE_BUFFER_SIZE: usize = perovskite_core::constants::PADDED_CHUNK_VOLUME;
@@ -247,15 +252,12 @@ type OffsetIndex = PackedChunkIndex;
 /// block-by-block.
 pub struct MapChunk {
     coord: ChunkCoordinate,
-    block_ids: Arc<CachelineAligned<[AtomicU32; STORAGE_BUFFER_SIZE]>>,
+    block_ids: ChunkStorageBuffer,
     extended_data: Box<FxHashMap<OffsetIndex, ExtendedData>>,
     dirty: bool,
 }
 impl MapChunk {
-    fn new(
-        coord: ChunkCoordinate,
-        storage: Arc<CachelineAligned<[AtomicU32; STORAGE_BUFFER_SIZE]>>,
-    ) -> Self {
+    fn new(coord: ChunkCoordinate, storage: ChunkStorageBuffer) -> Self {
         Self {
             coord,
             block_ids: storage,
@@ -387,7 +389,7 @@ impl MapChunk {
         coordinate: ChunkCoordinate,
         bytes: &[u8],
         game_state: &GameState,
-        storage: Arc<CachelineAligned<[AtomicU32; STORAGE_BUFFER_SIZE]>>,
+        storage: ChunkStorageBuffer,
         ext_data_behavior: ExtendedDataBehavior,
     ) -> Result<MapChunk> {
         let _span = span!("parse chunk");
@@ -642,7 +644,7 @@ fn parse_v1(
     mut chunk_data: mapchunk_proto::ChunkV1,
     coordinate: ChunkCoordinate,
     game_state: &GameState,
-    storage: Arc<CachelineAligned<[AtomicU32; STORAGE_BUFFER_SIZE]>>,
+    storage: ChunkStorageBuffer,
     run_cold_load_postprocessors: bool,
     ext_data_behavior: ExtendedDataBehavior,
 ) -> std::result::Result<MapChunk, Error> {
@@ -852,7 +854,7 @@ struct MapChunkHolder<S: SyncBackend> {
     // A bit hacky - there are two arcs to the same data - one in the chunk, and one here.
     // The one in MapChunk is used for strong reads/writes under the control of a RwLock.
     // This one here is used for weak reads that don't require any consistency guarantees.
-    atomic_storage: Arc<CachelineAligned<[AtomicU32; STORAGE_BUFFER_SIZE]>>,
+    atomic_storage: ChunkStorageBuffer,
     // This is set only if chunk's state is ready.
     fast_path_read_ready: AtomicBool,
 }
@@ -2335,7 +2337,7 @@ impl<S: SyncBackend, L: SyncBackend> ServerGameMap<S, L> {
     fn load_uncached_or_generate_chunk(
         &self,
         coord: ChunkCoordinate,
-        storage: Arc<CachelineAligned<[AtomicU32; STORAGE_BUFFER_SIZE]>>,
+        storage: ChunkStorageBuffer,
         ext_data_behavior: ExtendedDataBehavior,
     ) -> Result<(MapChunk, bool)> {
         let data = self
@@ -3476,10 +3478,7 @@ impl BackgroundCursor {
 #[derive(Default)]
 struct CursorLru {
     // LRU queue of cursor snapshots - most recent at index 0
-    entries: [Option<(
-        ChunkCoordinate,
-        Arc<CachelineAligned<[AtomicU32; STORAGE_BUFFER_SIZE]>>,
-    )>; 2],
+    entries: [Option<(ChunkCoordinate, ChunkStorageBuffer)>; 2],
 }
 
 impl CursorLru {
@@ -3497,11 +3496,7 @@ impl CursorLru {
         None
     }
 
-    fn put(
-        &mut self,
-        coord: ChunkCoordinate,
-        data: Arc<CachelineAligned<[AtomicU32; STORAGE_BUFFER_SIZE]>>,
-    ) {
+    fn put(&mut self, coord: ChunkCoordinate, data: ChunkStorageBuffer) {
         // 0 has the most recent, 1 has the older
         if self.entries[0].is_none() {
             self.entries[0] = Some((coord, data));

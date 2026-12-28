@@ -56,13 +56,13 @@ use crate::vulkan::shaders::{VkBufferCpu, VkDrawBufferGpu};
 use crate::vulkan::util::check_frustum;
 use crate::vulkan::{BufferReclaim, ReclaimType, ReclaimableBuffer, TransferBuffer, VulkanContext};
 use perovskite_core::protocol::map::ClientExtendedData;
-use perovskite_core::util::AtomicInstant;
+use perovskite_core::util::{AtomicInstant, SharedPaddedChunkBuffer};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
 use vulkano::DeviceSize;
 
 pub(crate) trait ChunkDataView {
     fn is_empty_optimization_hint(&self) -> bool;
-    fn block_ids(&self) -> Option<&Arc<[AtomicU32; PADDED_CHUNK_VOLUME]>>;
+    fn block_ids(&self) -> Option<&SharedPaddedChunkBuffer>;
     fn lightmap(&self) -> &[u8; PADDED_CHUNK_VOLUME];
     // fn weather(&self) -> &bitvec::BitArr!(for PADDED_CHUNK_VOLUME);
     fn get_block(&self, offset: ChunkOffset) -> BlockId {
@@ -116,7 +116,7 @@ impl ChunkDataView for LockedChunkDataView<'_> {
             .as_ref()
             .is_some_and(|x| x.iter().any(|v| v.load_block_relaxed() != BlockId(0))))
     }
-    fn block_ids(&self) -> Option<&Arc<[AtomicU32; PADDED_CHUNK_VOLUME]>> {
+    fn block_ids(&self) -> Option<&SharedPaddedChunkBuffer> {
         self.0.block_ids.as_ref()
     }
 
@@ -193,7 +193,7 @@ impl<'a> ChunkDataViewMut<'a> {
             .is_some_and(|x| x.iter().any(|v| v.load_block_relaxed() != BlockId(0)))
     }
 
-    pub(crate) fn block_ids(&self) -> Option<&Arc<[AtomicU32; PADDED_CHUNK_VOLUME]>> {
+    pub(crate) fn block_ids(&self) -> Option<&SharedPaddedChunkBuffer> {
         self.0.block_ids.as_ref()
     }
 
@@ -284,7 +284,7 @@ pub(crate) enum ChunkRenderState {
 pub(crate) struct ChunkData {
     /// Block_ids within this chunk *and* its neighbors.
     /// Future memory optimization - None if the chunk is all-air
-    pub(crate) block_ids: Option<Arc<[AtomicU32; PADDED_CHUNK_VOLUME]>>,
+    pub(crate) block_ids: Option<SharedPaddedChunkBuffer>,
     /// The calculated lightmap for this chunk + immediate neighbor blocks. The data is encoded as follows:
     /// Bottom four bits: local lighting
     /// Top four bits: global lighting
@@ -550,11 +550,11 @@ impl ClientChunk {
         }
     }
 
-    fn expand_ids(src: &[u32; CHUNK_VOLUME]) -> Option<Arc<[AtomicU32; PADDED_CHUNK_VOLUME]>> {
+    fn expand_ids(src: &[u32; CHUNK_VOLUME]) -> Option<SharedPaddedChunkBuffer> {
         if src.iter().all(|&x| x == 0) {
             return None;
         }
-        let dst: Arc<[AtomicU32; PADDED_CHUNK_VOLUME]> = bytemuck::zeroed_arc();
+        let dst: SharedPaddedChunkBuffer = bytemuck::zeroed_arc();
         perovskite_core::util::pad_chunk_buffer(&dst, src);
         Some(dst)
     }
@@ -1642,7 +1642,7 @@ enum ChunkNeighborOutcome {
 pub(crate) enum MaybeNeighborBuffer {
     NotLoaded,
     Zeros,
-    Data(Arc<[AtomicU32; PADDED_CHUNK_VOLUME]>),
+    Data(SharedPaddedChunkBuffer),
 }
 pub(crate) enum MaybeNeighborSlice<'a> {
     NotLoaded,

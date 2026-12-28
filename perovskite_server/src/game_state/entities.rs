@@ -49,11 +49,12 @@ use crate::game_state::items::{ItemInteractionResult, ItemStack};
 use crate::game_state::{client_ui::Popup, game_map::BlockLookup};
 use crate::{
     database::{GameDatabase, KeySpace},
-    formats, run_handler, CachelineAligned,
+    formats, run_handler,
 };
 use perovskite_core::constants::textures::FALLBACK_UNKNOWN_TEXTURE;
 use perovskite_core::protocol::game_rpc::EntityTarget;
 use perovskite_core::protocol::render::TextureReference;
+use perovskite_core::util::CachelineAligned;
 use rustc_hash::FxHashMap;
 use thiserror::Error;
 use tokio::task::JoinHandle;

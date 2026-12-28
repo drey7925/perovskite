@@ -312,11 +312,11 @@ mod propagation_tests {
         type Storage = BlockId;
 
         fn get(&self, offset: ChunkOffset) -> BlockId {
-            self.0 .0[offset.as_index()]
+            self.0 .0[offset.as_index().0 as usize]
         }
 
         fn vertical_slice(&self, x: u8, z: u8) -> &[BlockId] {
-            let base = ChunkOffset::new(x, 0, z).as_index();
+            let base = ChunkOffset::new(x, 0, z).as_index().0 as usize;
             (&self.0 .0[base..base + CHUNK_SIZE]).try_into().unwrap()
         }
     }

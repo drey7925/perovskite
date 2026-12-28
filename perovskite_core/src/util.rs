@@ -1,5 +1,6 @@
 use std::{
     fmt::Debug,
+    ops::{Deref, DerefMut},
     sync::{
         atomic::{AtomicU32, AtomicUsize},
         Arc,
@@ -7,6 +8,7 @@ use std::{
     time::Instant,
 };
 
+use bytemuck::Zeroable;
 use rand::Rng;
 
 use crate::{
@@ -210,3 +212,26 @@ pub fn unpad_chunk_buffer(
         }
     }
 }
+
+#[derive(Zeroable)]
+#[zeroable(bound = "T: Zeroable")]
+// Some Intel machines allegedly have shenanigans with a prefetcher bringing in an adjacent
+// 64B cacheline, making an effective transfer of 128B.
+// Also, Apple Silicon reports 128B.
+// We don't use crossbeam::utils::CachePadded because it is not bytemuck::Zeroable.
+#[repr(align(128))]
+pub struct CachelineAligned<T>(pub T);
+impl<T> Deref for CachelineAligned<T> {
+    type Target = T;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl<T> DerefMut for CachelineAligned<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+// Shared between client and server in the local singleplayer case.
+pub type SharedPaddedChunkBuffer = Arc<CachelineAligned<[AtomicU32; PADDED_CHUNK_VOLUME]>>;
