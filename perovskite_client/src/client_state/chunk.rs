@@ -27,9 +27,11 @@ use log::warn;
 use perovskite_core::block_id::special_block_defs::{AIR_ID, UNLOADED_CHUNK_BLOCK_ID};
 use perovskite_core::block_id::AtomicBlockIdExt;
 use perovskite_core::constants::{
-    CHUNK_SIZE, CHUNK_SIZE_F64, CHUNK_SIZE_U8, CHUNK_VOLUME, PADDED_CHUNK_SIZE, PADDED_CHUNK_VOLUME,
+    CHUNK_SIZE_F64, CHUNK_SIZE_U8, CHUNK_VOLUME, PADDED_CHUNK_VOLUME,
 };
-use perovskite_core::coordinates::{BlockCoordinate, ChunkOffset, ChunkOffsetForOcclusionExt};
+use perovskite_core::coordinates::{
+    BlockCoordinate, ChunkOffset, ChunkOffsetForOcclusionExt, PackedChunkIndex,
+};
 use perovskite_core::protocol::game_rpc::{self as rpc_proto, MapDeltaUpdateBatch};
 use perovskite_core::sync::DefaultSyncBackend;
 use perovskite_core::vertical_occlusion::{ChunkColumn, OcclusionField, Occlusions};
@@ -130,7 +132,7 @@ impl ChunkDataView for LockedChunkDataView<'_> {
     // }
 
     fn client_ext_data(&self, offset: ChunkOffset) -> Option<&ClientExtendedData> {
-        self.0.client_ext_data.get(&(offset.as_index() as u16))
+        self.0.client_ext_data.get(&(offset.as_index()))
     }
 
     fn raytrace_data(&self) -> Option<&VkChunkRaytraceData> {
@@ -301,7 +303,7 @@ pub(crate) struct ChunkData {
     // in case of collision, a chunk will be stale until the next rebuild (or until another change
     // is detected via the hash)
     raytrace_hash: (u64, u64),
-    client_ext_data: FxHashMap<u16, ClientExtendedData>,
+    client_ext_data: FxHashMap<PackedChunkIndex, ClientExtendedData>,
 }
 
 pub(crate) const TARGET_BATCH_OCCUPANCY: usize = 128;
@@ -411,10 +413,9 @@ impl ClientChunk {
         //     None
         // };
 
-        let mut client_ext_data: FxHashMap<u16, ClientExtendedData> =
-            FxHashMap::with_capacity(ced.len());
+        let mut client_ext_data = FxHashMap::with_capacity(ced.len());
         for val in ced {
-            client_ext_data.insert(val.offset_in_chunk as u16, val);
+            client_ext_data.insert(PackedChunkIndex(val.offset_in_chunk as u16), val);
         }
 
         let block_ids_was_some = block_ids.is_some();
@@ -549,26 +550,13 @@ impl ClientChunk {
         }
     }
 
-    fn expand_ids(ids: &[u32; CHUNK_VOLUME]) -> Option<Arc<[AtomicU32; PADDED_CHUNK_VOLUME]>> {
-        if ids.iter().all(|&x| x == 0) {
+    fn expand_ids(src: &[u32; CHUNK_VOLUME]) -> Option<Arc<[AtomicU32; PADDED_CHUNK_VOLUME]>> {
+        if src.iter().all(|&x| x == 0) {
             return None;
         }
-        let result: Arc<[AtomicU32; PADDED_CHUNK_VOLUME]> = bytemuck::zeroed_arc();
-        // until we return, there can be no concurrent access
-        for i in 0..CHUNK_SIZE {
-            for j in 0..CHUNK_SIZE {
-                for k in 0..CHUNK_SIZE {
-                    result[(i + 1) * PADDED_CHUNK_SIZE * PADDED_CHUNK_SIZE
-                        + (j + 1) * PADDED_CHUNK_SIZE
-                        + (k + 1)]
-                        .store(
-                            ids[i * CHUNK_SIZE * CHUNK_SIZE + j * CHUNK_SIZE + k],
-                            Ordering::Relaxed,
-                        );
-                }
-            }
-        }
-        Some(result)
+        let dst: Arc<[AtomicU32; PADDED_CHUNK_VOLUME]> = bytemuck::zeroed_arc();
+        perovskite_core::util::pad_chunk_buffer(&dst, src);
+        Some(dst)
     }
 
     pub(crate) fn data_for_batch(&self) -> Option<VkChunkVertexDataCpu> {
@@ -621,7 +609,7 @@ impl ClientChunk {
         let ids = Self::expand_ids(block_ids);
         let mut client_ext_data = FxHashMap::with_capacity(ced.len());
         for val in ced {
-            client_ext_data.insert(val.offset_in_chunk as u16, val);
+            client_ext_data.insert(PackedChunkIndex(val.offset_in_chunk as u16), val);
         }
         let mut data_guard = self.chunk_data.write();
         data_guard.block_ids = ids;
@@ -658,12 +646,12 @@ impl ClientChunk {
             None => {
                 chunk_data
                     .client_ext_data
-                    .remove(&(block_coord.offset().as_index() as u16));
+                    .remove(&(block_coord.offset().as_index()));
             }
             Some(x) => {
                 chunk_data
                     .client_ext_data
-                    .insert(block_coord.offset().as_index() as u16, x);
+                    .insert(block_coord.offset().as_index(), x);
             }
         }
         Ok(old_id != new_id)
@@ -763,7 +751,7 @@ impl ClientChunk {
             .chunk_data
             .read()
             .client_ext_data
-            .get(&(offset.as_index() as u16))
+            .get(&(offset.as_index()))
             .cloned();
         (id, ext_data)
     }
@@ -800,14 +788,14 @@ fn get_occlusion_for_proto(
     for x in 0..CHUNK_SIZE_U8 {
         for z in 0..CHUNK_SIZE_U8 {
             'inner: for y in 0..CHUNK_SIZE_U8 {
-                let id = block_ids[(ChunkOffset { x, y, z }).as_index()];
+                let id = block_ids[(ChunkOffset { x, y, z }).as_index().0 as usize];
                 if !block_types.propagates_light(id.into()) {
                     light_occlusion.set(x, z, true);
                     break 'inner;
                 }
             }
             'weather_inner: for y in 0..CHUNK_SIZE_U8 {
-                let id = block_ids[(ChunkOffset { x, y, z }).as_index()];
+                let id = block_ids[(ChunkOffset { x, y, z }).as_index().0 as usize];
                 if !block_types.propagates_weather(id.into()) {
                     weather_occlusion.set(x, z, true);
                     break 'weather_inner;
@@ -1219,7 +1207,7 @@ impl ChunkManager {
             map_sound.insert_or_update(
                 tick,
                 pos.position,
-                coord.with_offset(ChunkOffset::from_index(i)),
+                coord.with_offset(ChunkOffset::from_packed_index(PackedChunkIndex(i as u16))),
                 id.get(),
                 volume,
             )
@@ -1240,7 +1228,9 @@ impl ChunkManager {
             client_state
                 .text_renderer
                 .insert_or_update(
-                    coord.with_offset(ChunkOffset::from_index(ced.offset_in_chunk as usize)),
+                    coord.with_offset(ChunkOffset::from_packed_index(PackedChunkIndex(
+                        ced.offset_in_chunk as u16,
+                    ))),
                     ced.rendered_text.clone(),
                 )
                 .await;

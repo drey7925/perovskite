@@ -20,7 +20,10 @@ use std::collections::{BTreeMap, HashMap};
 use anyhow::{Context, Result};
 use bytemuck::cast_slice;
 use itertools::Itertools;
-use perovskite_core::{block_id::BlockId, coordinates::BlockCoordinate};
+use perovskite_core::{
+    block_id::BlockId,
+    coordinates::{BlockCoordinate, PackedChunkIndex},
+};
 
 use crate::game_state::blocks::{BlockTypeManager, ExtendedData};
 
@@ -130,7 +133,7 @@ impl SerializedTemplate {
             let (block_type, _) = blocks.get_block_by_id(in_mem.blocks[*index])?;
 
             let ext_data_proto = super::serialize_ext_data_for_server(
-                0,                             // The offset is bogus; we will reconstruct it later.
+                PackedChunkIndex(0), // The offset is bogus; we will reconstruct it later.
                 BlockCoordinate::new(0, 0, 0), // only used for error reporting
                 ext_data,
                 block_type,

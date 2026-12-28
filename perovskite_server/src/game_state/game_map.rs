@@ -18,6 +18,7 @@ use anyhow::Error;
 use enumflags2::{BitFlag, BitFlags};
 use perovskite_core::block_id::BlockId;
 use perovskite_core::constants::{CHUNK_SIZE, CHUNK_SIZE_U8, CHUNK_VOLUME};
+use perovskite_core::coordinates::PackedChunkIndex;
 use perovskite_core::vertical_occlusion::{ChunkColumn, LightScratchpad, OcclusionField};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::{Deref, DerefMut};
@@ -83,7 +84,45 @@ where
     fn from_bytes(bytes: &[u8]) -> Result<Self>;
 }
 
-#[derive(Clone, Debug)]
+trait StorageIndex {
+    fn to_storage_offset(self) -> usize;
+}
+#[cfg(feature = "singleplayer-shared-buffers")]
+impl StorageIndex for ChunkOffset {
+    #[inline(always)]
+    fn to_storage_offset(self) -> usize {
+        use perovskite_core::coordinates::ChunkOffsetForOcclusionExt;
+        self.as_padded_index()
+    }
+}
+#[cfg(not(feature = "singleplayer-shared-buffers"))]
+impl StorageIndex for ChunkOffset {
+    #[inline(always)]
+    fn to_storage_offset(self) -> usize {
+        self.as_index().0 as usize
+    }
+}
+
+#[cfg(feature = "singleplayer-shared-buffers")]
+impl StorageIndex for PackedChunkIndex {
+    #[inline(always)]
+    fn to_storage_offset(self) -> usize {
+        ChunkOffset::from_packed_index(self).to_storage_offset()
+    }
+}
+#[cfg(not(feature = "singleplayer-shared-buffers"))]
+impl StorageIndex for PackedChunkIndex {
+    #[inline(always)]
+    fn to_storage_offset(self) -> usize {
+        self.0 as usize
+    }
+}
+
+#[cfg(feature = "singleplayer-shared-buffers")]
+const STORAGE_BUFFER_SIZE: usize = perovskite_core::constants::PADDED_CHUNK_VOLUME;
+#[cfg(not(feature = "singleplayer-shared-buffers"))]
+const STORAGE_BUFFER_SIZE: usize = perovskite_core::constants::CHUNK_VOLUME;
+
 pub enum CasOutcome<T, U> {
     /// The block compared equal to the expected and was set accordingly.
     Match {
@@ -199,7 +238,7 @@ pub(crate) enum ChunkUsage {
     Server,
 }
 
-type OffsetIndex = u32;
+type OffsetIndex = PackedChunkIndex;
 /// Representation of a single chunk in memory. Most game logic should instead use the game map directly,
 /// which abstracts over chunk boundaries and presents a unified interface that does not require being aware
 /// of how chunks are divided.
@@ -208,14 +247,14 @@ type OffsetIndex = u32;
 /// block-by-block.
 pub struct MapChunk {
     coord: ChunkCoordinate,
-    block_ids: Arc<CachelineAligned<[AtomicU32; CHUNK_VOLUME]>>,
+    block_ids: Arc<CachelineAligned<[AtomicU32; STORAGE_BUFFER_SIZE]>>,
     extended_data: Box<FxHashMap<OffsetIndex, ExtendedData>>,
     dirty: bool,
 }
 impl MapChunk {
     fn new(
         coord: ChunkCoordinate,
-        storage: Arc<CachelineAligned<[AtomicU32; CHUNK_VOLUME]>>,
+        storage: Arc<CachelineAligned<[AtomicU32; STORAGE_BUFFER_SIZE]>>,
     ) -> Self {
         Self {
             coord,
@@ -250,11 +289,10 @@ impl MapChunk {
         match usage {
             ChunkUsage::Server => {
                 for (index, ext_data) in self.extended_data.iter() {
-                    let index = *index as usize;
-                    let offset = ChunkOffset::from_index(index);
+                    let offset = ChunkOffset::from_packed_index(*index);
                     let block_coord = self.coord.with_offset(offset);
                     if let Some(ext_data_proto) = self.extended_data_to_proto_server(
-                        index,
+                        *index,
                         block_coord,
                         ext_data,
                         game_state.block_types(),
@@ -265,11 +303,10 @@ impl MapChunk {
             }
             ChunkUsage::Client => {
                 for (index, ext_data) in self.extended_data.iter() {
-                    let index = *index as usize;
-                    let offset = ChunkOffset::from_index(index);
+                    let offset = ChunkOffset::from_packed_index(*index);
                     let block_coord = self.coord.with_offset(offset);
                     if let Some(ext_data_proto) = self.extended_data_to_proto_client(
-                        index,
+                        *index,
                         block_coord,
                         ext_data,
                         game_state.block_types(),
@@ -283,11 +320,7 @@ impl MapChunk {
         let proto = mapchunk_proto::StoredChunk {
             chunk_data: Some(mapchunk_proto::stored_chunk::ChunkData::V1(
                 mapchunk_proto::ChunkV1 {
-                    block_ids: self
-                        .block_ids
-                        .iter()
-                        .map(|x| x.load(Ordering::Relaxed))
-                        .collect(),
+                    block_ids: self.proto_block_ids(),
                     extended_data,
                     client_extended_data,
                 },
@@ -297,15 +330,33 @@ impl MapChunk {
 
         Ok(proto)
     }
+
+    #[cfg(feature = "singleplayer-shared-buffers")]
+    fn proto_block_ids(&self) -> Vec<u32> {
+        let mut dst = bytemuck::zeroed_vec(CHUNK_VOLUME);
+        let dst_slice: &mut [u32; CHUNK_VOLUME] = dst.as_mut_slice().try_into().unwrap();
+
+        perovskite_core::util::unpad_chunk_buffer(dst_slice, &self.block_ids);
+        dst
+    }
+
+    #[cfg(not(feature = "singleplayer-shared-buffers"))]
+    fn proto_block_ids(&self) -> Vec<u32> {
+        self.block_ids
+            .iter()
+            .map(|x| x.load(Ordering::Relaxed))
+            .collect()
+    }
+
     fn extended_data_to_proto_client(
         &self,
-        block_index: usize,
+        block_index: PackedChunkIndex,
         block_coord: BlockCoordinate,
         ext_data: &ExtendedData,
         blocks: &BlockTypeManager,
     ) -> Result<Option<mapchunk_proto::ClientExtendedData>> {
         // We're in MapChunk, so we have at least a read-level mutex, meaning we can use a relaxed load
-        let id = self.block_ids[block_index].load(Ordering::Relaxed);
+        let id = self.block_ids[block_index.to_storage_offset()].load(Ordering::Relaxed);
 
         if !blocks.has_client_side_extended_data(id.into()) {
             return Ok(None);
@@ -313,20 +364,20 @@ impl MapChunk {
         let serialized_custom_data =
             serialize_single_client_extended_data(block_coord, ext_data, blocks, id.into())?;
         Ok(serialized_custom_data.map(|x| ClientExtendedData {
-            offset_in_chunk: block_index as u32,
+            offset_in_chunk: block_index.0 as u32,
             ..x
         }))
     }
 
     fn extended_data_to_proto_server(
         &self,
-        block_index: usize,
+        block_index: PackedChunkIndex,
         block_coord: BlockCoordinate,
         ext_data: &ExtendedData,
         block_types: &BlockTypeManager,
     ) -> Result<Option<mapchunk_proto::ExtendedData>> {
         // We're in MapChunk, so we have at least a read-level mutex, meaning we can use a relaxed load
-        let id = self.block_ids[block_index].load(Ordering::Relaxed);
+        let id = self.block_ids[block_index.to_storage_offset()].load(Ordering::Relaxed);
         let (block_type, _) = block_types.get_block_by_id(id.into())?;
 
         serialize_ext_data_for_server(block_index, block_coord, ext_data, block_type)
@@ -336,7 +387,7 @@ impl MapChunk {
         coordinate: ChunkCoordinate,
         bytes: &[u8],
         game_state: &GameState,
-        storage: Arc<CachelineAligned<[AtomicU32; CHUNK_VOLUME]>>,
+        storage: Arc<CachelineAligned<[AtomicU32; STORAGE_BUFFER_SIZE]>>,
         ext_data_behavior: ExtendedDataBehavior,
     ) -> Result<MapChunk> {
         let _span = span!("parse chunk");
@@ -369,23 +420,25 @@ impl MapChunk {
     /// Sets the block at the given coordinate within the chunk.
     /// This function is intended to be used from map generators and bulk timer callbacks
     ///
-    /// TODO refactor and fix
+    /// When iterating fast through blocks on the server, this can be efficient since PackedChunkIndex
+    /// directly indexes into the packed chunks held by the server in non-singleplayer mode. However in singleplayer
+    /// the cost is probably closer to set_block since the index has to be converted to the singleplayer-oriented
+    /// memory-saving layout that can be shared with the client.
     #[inline]
     pub fn set_block_by_index(
         &mut self,
-        index: usize,
+        index: PackedChunkIndex,
         block: BlockId,
         extended_data: Option<ExtendedData>,
     ) -> (BlockId, Option<ExtendedData>) {
         // We have a &mut MapChunk, meaning we can use relaxed loads and stores
-        let old_block = BlockId(self.block_ids[index].load(Ordering::Relaxed));
+        let old_block = BlockId(self.block_ids[index.to_storage_offset()].load(Ordering::Relaxed));
         let extended_data_was_some = extended_data.is_some();
-        self.block_ids[index].store(block.into(), Ordering::Relaxed);
+        self.block_ids[index.to_storage_offset()].store(block.into(), Ordering::Relaxed);
         let old_ext_data = if let Some(extended_data) = extended_data {
-            self.extended_data
-                .insert(index.try_into().unwrap(), extended_data)
+            self.extended_data.insert(index, extended_data)
         } else {
-            self.extended_data.remove(&index.try_into().unwrap())
+            self.extended_data.remove(&index)
         };
 
         if old_block != block || extended_data_was_some || old_ext_data.is_some() {
@@ -402,10 +455,9 @@ impl MapChunk {
 
     #[inline]
     pub fn set_block_no_ext(&mut self, offset: ChunkOffset, block: BlockId) {
-        let index = offset.as_index();
-        self.block_ids[index].store(block.0, Ordering::Relaxed);
+        self.block_ids[offset.to_storage_offset()].store(block.0, Ordering::Relaxed);
         if !self.extended_data.is_empty() {
-            self.extended_data.remove(&(index as OffsetIndex));
+            self.extended_data.remove(&offset.as_index());
         }
         self.dirty = true;
     }
@@ -420,16 +472,18 @@ impl MapChunk {
         if blocks.is_empty() {
             return;
         }
-        let start = ChunkOffset { x, y: y_start, z }.as_index();
+        let start_storage = ChunkOffset { x, y: y_start, z }.to_storage_offset();
+        let start_packed = ChunkOffset { x, y: y_start, z }.as_index();
         if self.extended_data.is_empty() {
             for (dy, &block) in blocks.iter().enumerate() {
-                self.block_ids[start + dy].store(block.0, Ordering::Relaxed);
+                self.block_ids[start_storage + dy].store(block.0, Ordering::Relaxed);
             }
         } else {
             for (dy, &block) in blocks.iter().enumerate() {
-                let index = start + dy;
-                self.block_ids[index].store(block.0, Ordering::Relaxed);
-                self.extended_data.remove(&(index as OffsetIndex));
+                let storage_index = start_storage + dy;
+                let packed_index = PackedChunkIndex(start_packed.0 + dy as u16);
+                self.block_ids[storage_index].store(block.0, Ordering::Relaxed);
+                self.extended_data.remove(&packed_index);
             }
         }
         self.dirty = true;
@@ -441,22 +495,22 @@ impl MapChunk {
         if a == b {
             return;
         }
+        let a_index = a.as_index();
+        let b_index = b.as_index();
 
         // .swap() would have been nice, but it won't borrowck.
-        let a_id = self.block_ids[a.as_index()].load(Ordering::Relaxed);
-        let b_id = self.block_ids[b.as_index()].load(Ordering::Relaxed);
-        self.block_ids[a.as_index()].store(b_id, Ordering::Relaxed);
-        self.block_ids[b.as_index()].store(a_id, Ordering::Relaxed);
+        let a_id = self.block_ids[a.to_storage_offset()].load(Ordering::Relaxed);
+        let b_id = self.block_ids[b.to_storage_offset()].load(Ordering::Relaxed);
+        self.block_ids[a.to_storage_offset()].store(b_id, Ordering::Relaxed);
+        self.block_ids[b.to_storage_offset()].store(a_id, Ordering::Relaxed);
 
-        let a_ext = self.extended_data.remove(&(a.as_index() as OffsetIndex));
-        let b_ext = self.extended_data.remove(&(b.as_index() as OffsetIndex));
+        let a_ext = self.extended_data.remove(&a_index);
+        let b_ext = self.extended_data.remove(&b_index);
         if let Some(a_ext) = a_ext {
-            self.extended_data
-                .insert(b.as_index() as OffsetIndex, a_ext);
+            self.extended_data.insert(b_index, a_ext);
         }
         if let Some(b_ext) = b_ext {
-            self.extended_data
-                .insert(a.as_index() as OffsetIndex, b_ext);
+            self.extended_data.insert(a_index, b_ext);
         }
         self.dirty = true;
     }
@@ -468,27 +522,19 @@ impl MapChunk {
         b_coord: ChunkOffset,
     ) {
         // std::mem::swap would have been nice, but it won't borrowck.
-        let a_id = a_chunk.block_ids[a_coord.as_index()].load(Ordering::Relaxed);
-        let b_id = b_chunk.block_ids[b_coord.as_index()].load(Ordering::Relaxed);
-        a_chunk.block_ids[a_coord.as_index()].store(b_id, Ordering::Relaxed);
-        b_chunk.block_ids[b_coord.as_index()].store(a_id, Ordering::Relaxed);
+        let a_id = a_chunk.block_ids[a_coord.to_storage_offset()].load(Ordering::Relaxed);
+        let b_id = b_chunk.block_ids[b_coord.to_storage_offset()].load(Ordering::Relaxed);
+        a_chunk.block_ids[a_coord.to_storage_offset()].store(b_id, Ordering::Relaxed);
+        b_chunk.block_ids[b_coord.to_storage_offset()].store(a_id, Ordering::Relaxed);
 
         // a_chunk and b_chunk cannot alias each other, so no need for an equality check
-        let a_ext = a_chunk
-            .extended_data
-            .remove(&(a_coord.as_index() as OffsetIndex));
-        let b_ext = b_chunk
-            .extended_data
-            .remove(&(b_coord.as_index() as OffsetIndex));
+        let a_ext = a_chunk.extended_data.remove(&(a_coord.as_index()));
+        let b_ext = b_chunk.extended_data.remove(&(b_coord.as_index()));
         if let Some(a_ext) = a_ext {
-            b_chunk
-                .extended_data
-                .insert(b_coord.as_index() as OffsetIndex, a_ext);
+            b_chunk.extended_data.insert(b_coord.as_index(), a_ext);
         }
         if let Some(b_ext) = b_ext {
-            a_chunk
-                .extended_data
-                .insert(a_coord.as_index() as OffsetIndex, b_ext);
+            a_chunk.extended_data.insert(a_coord.as_index(), b_ext);
         }
         a_chunk.dirty = true;
         b_chunk.dirty = true;
@@ -497,12 +543,12 @@ impl MapChunk {
     #[inline]
     pub fn get_block(&self, coordinate: ChunkOffset) -> BlockId {
         // We have a &MapChunk, meaning we can use relaxed loads
-        BlockId(self.block_ids[coordinate.as_index()].load(Ordering::Relaxed))
+        BlockId(self.block_ids[coordinate.to_storage_offset()].load(Ordering::Relaxed))
     }
 
     #[inline]
-    pub fn get_block_by_index(&self, index: usize) -> BlockId {
-        BlockId(self.block_ids[index].load(Ordering::Relaxed))
+    pub fn get_block_by_index(&self, index: PackedChunkIndex) -> BlockId {
+        BlockId(self.block_ids[index.to_storage_offset()].load(Ordering::Relaxed))
     }
 
     pub fn get_block_with_ext_data<T>(
@@ -511,10 +557,10 @@ impl MapChunk {
         extended_data_callback: impl FnOnce(&ExtendedData) -> Option<T>,
     ) -> (BlockId, Option<T>) {
         // We have a &MapChunk (under a read guard), so relaxed loads are fine.
-        let id = self.block_ids[offset.as_index()].load(Ordering::Relaxed);
+        let id = self.block_ids[offset.to_storage_offset()].load(Ordering::Relaxed);
         let ext_data = self
             .extended_data
-            .get(&(offset.as_index() as OffsetIndex))
+            .get(&(offset.as_index()))
             .and_then(|ext_data| extended_data_callback(ext_data));
         (BlockId(id), ext_data)
     }
@@ -528,7 +574,7 @@ impl MapChunk {
 }
 
 fn serialize_ext_data_for_server(
-    block_index: usize,
+    block_index: PackedChunkIndex,
     block_coord: BlockCoordinate,
     ext_data: &ExtendedData,
     block_type: &blocks::BlockType,
@@ -564,7 +610,8 @@ fn serialize_ext_data_for_server(
             .collect();
 
         Ok(Some(mapchunk_proto::ExtendedData {
-            offset_in_chunk: block_index.try_into().unwrap(),
+            // proto/network uses the packed position, regardless of server flags
+            offset_in_chunk: block_index.0.try_into().unwrap(),
             serialized_data: serialized_custom_data.unwrap_or_default(),
             simple_storage: ext_data.simple_data.clone(),
             inventories,
@@ -595,23 +642,23 @@ fn parse_v1(
     mut chunk_data: mapchunk_proto::ChunkV1,
     coordinate: ChunkCoordinate,
     game_state: &GameState,
-    storage: Arc<CachelineAligned<[AtomicU32; CHUNK_VOLUME]>>,
+    storage: Arc<CachelineAligned<[AtomicU32; STORAGE_BUFFER_SIZE]>>,
     run_cold_load_postprocessors: bool,
     ext_data_behavior: ExtendedDataBehavior,
 ) -> std::result::Result<MapChunk, Error> {
     let mut extended_data = FxHashMap::default();
-    ensure!(
-        chunk_data.block_ids.len() == CHUNK_VOLUME,
-        "Block IDs length != CHUNK_VOLUME"
-    );
+
+    let src = match <&mut [u32; CHUNK_VOLUME]>::try_from(chunk_data.block_ids.as_mut_slice()) {
+        Ok(slice) => slice,
+        Err(_) => {
+            bail!("Block IDs length != CHUNK_VOLUME");
+        }
+    };
+    let src: &mut [BlockId; CHUNK_VOLUME] = bytemuck::must_cast_mut(src);
     if run_cold_load_postprocessors {
         // The length should be right, so this should be safe and zero or low cost
         for processor in game_state.block_types().cold_load_postprocessors() {
-            let cast: &mut [BlockId] =
-                bytemuck::must_cast_slice_mut(chunk_data.block_ids.as_mut_slice());
-            let sized: &mut [BlockId; CHUNK_VOLUME] =
-                cast.try_into().expect("Failed to convert to BlockId array");
-            processor(sized);
+            processor(src);
         }
     }
 
@@ -619,22 +666,30 @@ fn parse_v1(
         for ext_data_proto in chunk_data.extended_data.into_iter() {
             let offset_in_chunk = ext_data_proto.offset_in_chunk;
             ensure!(offset_in_chunk < (CHUNK_VOLUME as u32));
-            let offset = ChunkOffset::from_index(offset_in_chunk as usize);
+            let offset = ChunkOffset::from_packed_index(PackedChunkIndex(offset_in_chunk as u16));
             let block_coord = coordinate.with_offset(offset);
-            let block_id = *chunk_data.block_ids.get(offset_in_chunk as usize).expect(
-            "Block IDs vec lookup failed, even though bounds check passed. This should not happen.",
-        );
+            let block_id = src[offset_in_chunk as usize];
             let (block_def, _) = game_state
                 .game_map()
                 .block_type_manager()
                 .get_block_by_id(block_id.into())?;
             let ext_data = deserialize_server_ext_data(ext_data_proto, block_coord, block_def)?;
-            extended_data.insert(offset_in_chunk.try_into().unwrap(), ext_data);
+            extended_data.insert(offset.as_index(), ext_data);
         }
     }
-    for (i, block_id) in chunk_data.block_ids.iter().enumerate() {
-        storage[i].store(*block_id, Ordering::Relaxed);
-    }
+    #[cfg(feature = "singleplayer-shared-buffers")]
+    {
+        perovskite_core::util::pad_chunk_buffer(storage.deref().deref(), &src);
+    };
+
+    #[cfg(not(feature = "singleplayer-shared-buffers"))]
+    {
+        for (i, block_id) in src.iter().enumerate() {
+            use perovskite_core::block_id::AtomicBlockIdExt;
+            storage[i].store_block_relaxed(*block_id);
+        }
+    };
+
     Ok(MapChunk {
         coord: coordinate,
         block_ids: storage.clone(),
@@ -736,7 +791,7 @@ impl<'a, S: SyncBackend> MapChunkInnerWriteGuard<'a, S> {
         }
     }
 
-    fn clone_block_ids(&self) -> Box<[u32; CHUNK_VOLUME]> {
+    fn clone_block_ids(&self) -> Box<[u32; STORAGE_BUFFER_SIZE]> {
         self.block_ids
             .iter()
             .map(|x| x.load(Ordering::Relaxed))
@@ -797,7 +852,7 @@ struct MapChunkHolder<S: SyncBackend> {
     // A bit hacky - there are two arcs to the same data - one in the chunk, and one here.
     // The one in MapChunk is used for strong reads/writes under the control of a RwLock.
     // This one here is used for weak reads that don't require any consistency guarantees.
-    atomic_storage: Arc<CachelineAligned<[AtomicU32; CHUNK_VOLUME]>>,
+    atomic_storage: Arc<CachelineAligned<[AtomicU32; STORAGE_BUFFER_SIZE]>>,
     // This is set only if chunk's state is ready.
     fast_path_read_ready: AtomicBool,
 }
@@ -809,7 +864,7 @@ impl<S: SyncBackend> MapChunkHolder<S> {
             last_accessed: AtomicInstant::new(),
             last_written: AtomicInstant::new(),
             // TODO: make bloom filter configurable or adaptive
-            // For now, 128 bytes is a reasonable overhead (a chunk contains CHUNK_VOLUME u32s which is 16 KiB already + extended data)
+            // For now, 128 bytes is a reasonable overhead (a chunk contains STORAGE_BUFFER_SIZE u32s which is 16 KiB already + extended data)
             // 5 hashers is a reasonable tradeoff - it's not the best false positive rate, but less hashers means cheaper insertion
             block_bloom_filter: cbloom::Filter::with_size_and_hashers(256, 7),
             atomic_storage: bytemuck::allocation::zeroed_arc(),
@@ -1381,7 +1436,7 @@ impl<S: SyncBackend, L: SyncBackend> ServerGameMap<S, L> {
             )?;
             let chunk = chunk_guard.wait_and_get_for_read(token)?;
 
-            let id = chunk.block_ids[coord.offset().as_index()].load(Ordering::Relaxed);
+            let id = chunk.block_ids[coord.offset().to_storage_offset()].load(Ordering::Relaxed);
             Ok(id.into())
         })
     }
@@ -1415,11 +1470,8 @@ impl<S: SyncBackend, L: SyncBackend> ServerGameMap<S, L> {
             )?;
             let chunk = chunk_guard.wait_and_get_for_read(token)?;
 
-            let id = chunk.block_ids[coord.offset().as_index()].load(Ordering::Relaxed);
-            let ext_data = match chunk
-                .extended_data
-                .get(&coord.offset().as_index().try_into().unwrap())
-            {
+            let id = chunk.block_ids[coord.offset().to_storage_offset()].load(Ordering::Relaxed);
+            let ext_data = match chunk.extended_data.get(&coord.offset().as_index()) {
                 Some(x) => extended_data_callback(BlockId(id), x)?,
                 None => None,
             };
@@ -1446,11 +1498,8 @@ impl<S: SyncBackend, L: SyncBackend> ServerGameMap<S, L> {
                 None => return Ok(None),
             };
 
-            let id = chunk.block_ids[coord.offset().as_index()].load(Ordering::Relaxed);
-            let ext_data = match chunk
-                .extended_data
-                .get(&coord.offset().as_index().try_into().unwrap())
-            {
+            let id = chunk.block_ids[coord.offset().to_storage_offset()].load(Ordering::Relaxed);
+            let ext_data = match chunk.extended_data.get(&coord.offset().as_index()) {
                 Some(x) => extended_data_callback(BlockId(id), x),
                 None => None,
             };
@@ -1474,7 +1523,7 @@ impl<S: SyncBackend, L: SyncBackend> ServerGameMap<S, L> {
             // If someone requires synchronization between blocks, they're doing something subtle - initially
             // they can use their own barriers, and we can revisit this in the future if a need arises.
             Some(
-                chunk_guard.atomic_storage[coord.offset().as_index()]
+                chunk_guard.atomic_storage[coord.offset().to_storage_offset()]
                     .load(Ordering::Relaxed)
                     .into(),
             )
@@ -1815,13 +1864,11 @@ impl<S: SyncBackend, L: SyncBackend> ServerGameMap<S, L> {
         let mut invalidations = Invalidations::empty();
 
         let offset = coord.offset();
-        let mut extended_data = chunk
-            .extended_data
-            .remove(&offset.as_index().try_into().unwrap());
+        let mut extended_data = chunk.extended_data.remove(&offset.as_index());
 
         let mut data_holder = ExtendedDataHolder::new(&mut extended_data);
 
-        let old_id = chunk.block_ids[offset.as_index()]
+        let old_id = chunk.block_ids[offset.to_storage_offset()]
             .load(Ordering::Relaxed)
             .into();
         let mut new_id = old_id;
@@ -1833,13 +1880,11 @@ impl<S: SyncBackend, L: SyncBackend> ServerGameMap<S, L> {
         let extended_data_dirty = data_holder.dirty();
         let client_ext_data = self.maybe_client_ext_data(coord, new_id, extended_data.as_ref())?;
         if let Some(new_data) = extended_data {
-            chunk
-                .extended_data
-                .insert(offset.as_index().try_into().unwrap(), new_data);
+            chunk.extended_data.insert(offset.as_index(), new_data);
         }
 
         if new_id != old_id {
-            chunk.block_ids[offset.as_index()].store(new_id.into(), Ordering::Relaxed);
+            chunk.block_ids[offset.to_storage_offset()].store(new_id.into(), Ordering::Relaxed);
             chunk.dirty = true;
             holder.block_bloom_filter.insert(new_id.base_id() as u64)
         }
@@ -2290,7 +2335,7 @@ impl<S: SyncBackend, L: SyncBackend> ServerGameMap<S, L> {
     fn load_uncached_or_generate_chunk(
         &self,
         coord: ChunkCoordinate,
-        storage: Arc<CachelineAligned<[AtomicU32; CHUNK_VOLUME]>>,
+        storage: Arc<CachelineAligned<[AtomicU32; STORAGE_BUFFER_SIZE]>>,
         ext_data_behavior: ExtendedDataBehavior,
     ) -> Result<(MapChunk, bool)> {
         let data = self
@@ -2345,7 +2390,7 @@ impl<S: SyncBackend, L: SyncBackend> ServerGameMap<S, L> {
             // If this is contended, something else has already gone terribly wrong.
             match chunk.chunk.into_inner() {
                 HolderState::Empty => {
-                    panic!("chunk unload got a chunk with an empty holder. This should never happen - please file a bug");
+                    panic!("chunk unload got a chunk with an empty holder. This should not happen unless chunk loading crashed in a weird way - please file a bug");
                 }
                 HolderState::Err(e) => {
                     warn!("chunk unload trying to unload a chunk with an error: {e:?}");
@@ -2627,7 +2672,7 @@ impl<S: SyncBackend, L: SyncBackend> ServerGameMap<S, L> {
         let mut detached_chunk = MapChunk {
             coord,
             block_ids: Arc::new(CachelineAligned(
-                [const { AtomicU32::new(0) }; CHUNK_VOLUME],
+                [const { AtomicU32::new(0) }; STORAGE_BUFFER_SIZE],
             )),
             extended_data: Box::new(Default::default()),
             dirty: false,
@@ -2639,12 +2684,10 @@ impl<S: SyncBackend, L: SyncBackend> ServerGameMap<S, L> {
             .fill_chunk(coord, &mut detached_chunk);
 
         self.bulk_write_chunk(coord, |dst| {
-            for i in 0..CHUNK_VOLUME {
-                dst.set_block(
-                    ChunkOffset::from_index(i),
-                    detached_chunk.block_ids[i].load(Ordering::Relaxed).into(),
-                    None,
-                );
+            // We're bypassing the packed index stuff here because we're iterating over the raw
+            // storage array. The padding will get reset but that's OK.
+            for (dst_el, src_el) in dst.block_ids.iter().zip(detached_chunk.block_ids.iter()) {
+                dst_el.store(src_el.load(Ordering::Relaxed), Ordering::Relaxed);
             }
             Ok(())
         })
@@ -3389,7 +3432,9 @@ impl BackgroundCursor {
         }
         if let Some(data) = self.private_working_set.get(chunk_coord) {
             // Relaxed reads: see precondition on self.private_working_set
-            return Ok(BlockId(data[offset.as_index()].load(Ordering::Relaxed)));
+            return Ok(BlockId(
+                data[offset.to_storage_offset()].load(Ordering::Relaxed),
+            ));
         }
         let real_chunk_outer = self.map.try_get_chunk(chunk_coord, false);
         if let Some(real_chunk) = real_chunk_outer {
@@ -3397,15 +3442,16 @@ impl BackgroundCursor {
             if holder.fast_path_read_ready.load(Ordering::Acquire) {
                 // The storage array is valid, and we can grab a clone of it.
                 let data = Arc::clone(&holder.atomic_storage);
-                let block_id = BlockId(data[offset.as_index()].load(Ordering::Relaxed));
+                let block_id = BlockId(data[offset.to_storage_offset()].load(Ordering::Relaxed));
                 self.private_working_set.put(chunk_coord, data);
                 return Ok(block_id);
             } else {
                 // There's an outer guard so _someone_ is loading it. Wait for them to finish, then read and clone.
                 return crate::block_in_place(|token| {
                     let inner = holder.wait_and_get_for_read(token)?;
-                    let block_id =
-                        BlockId(inner.block_ids[offset.as_index()].load(Ordering::Relaxed));
+                    let block_id = BlockId(
+                        inner.block_ids[offset.to_storage_offset()].load(Ordering::Relaxed),
+                    );
                     self.private_working_set
                         .put(chunk_coord, Arc::clone(&inner.block_ids));
                     Ok(block_id)
@@ -3421,7 +3467,7 @@ impl BackgroundCursor {
         )?;
         // Precondition still holds - we were the thread that did the load, and we finished running
         // the load/generate function.
-        let block_id = BlockId(chunk.block_ids[offset.as_index()].load(Ordering::Relaxed));
+        let block_id = BlockId(chunk.block_ids[offset.to_storage_offset()].load(Ordering::Relaxed));
         self.private_working_set.put(chunk_coord, chunk.block_ids);
         Ok(block_id)
     }
@@ -3432,12 +3478,15 @@ struct CursorLru {
     // LRU queue of cursor snapshots - most recent at index 0
     entries: [Option<(
         ChunkCoordinate,
-        Arc<CachelineAligned<[AtomicU32; CHUNK_VOLUME]>>,
+        Arc<CachelineAligned<[AtomicU32; STORAGE_BUFFER_SIZE]>>,
     )>; 2],
 }
 
 impl CursorLru {
-    fn get(&self, coord: ChunkCoordinate) -> Option<&CachelineAligned<[AtomicU32; CHUNK_VOLUME]>> {
+    fn get(
+        &self,
+        coord: ChunkCoordinate,
+    ) -> Option<&CachelineAligned<[AtomicU32; STORAGE_BUFFER_SIZE]>> {
         for entry in self.entries.iter() {
             if let Some((chunk_coord, data)) = entry {
                 if *chunk_coord == coord {
@@ -3451,7 +3500,7 @@ impl CursorLru {
     fn put(
         &mut self,
         coord: ChunkCoordinate,
-        data: Arc<CachelineAligned<[AtomicU32; CHUNK_VOLUME]>>,
+        data: Arc<CachelineAligned<[AtomicU32; STORAGE_BUFFER_SIZE]>>,
     ) {
         // 0 has the most recent, 1 has the older
         if self.entries[0].is_none() {
@@ -3503,7 +3552,7 @@ mod tests {
             let batch_ids: Vec<BlockId> = gs
                 .game_map()
                 .bulk_read_chunk(ChunkCoordinate::new(0, 0, 0), |map_chunk| {
-                    Ok((0..CHUNK_VOLUME)
+                    Ok(PackedChunkIndex::all_values()
                         .map(|i| map_chunk.get_block_by_index(i))
                         .collect())
                 })
@@ -3552,12 +3601,12 @@ mod tests {
                 let chunk = ZERO_COORD.chunk();
 
                 // Write a distinct block ID at every offset so the comparison is meaningful
-                for index in 0..CHUNK_VOLUME {
-                    let offset = ChunkOffset::from_index(index);
+                for index in PackedChunkIndex::all_values() {
+                    let offset = ChunkOffset::from_packed_index(index);
                     let coord = chunk.with_offset(offset);
                     gs.game_map()
                         .mutate_block_atomically(coord, |block, _ext| {
-                            *block = BlockId(index as u32);
+                            *block = BlockId(index.0 as u32);
                             Ok(())
                         })?;
                 }
@@ -3565,17 +3614,21 @@ mod tests {
                 // Collect block IDs via batch_read
                 let batch_ids: Vec<BlockId> =
                     gs.game_map().bulk_read_chunk(chunk, |map_chunk| {
-                        Ok((0..CHUNK_VOLUME)
+                        Ok(PackedChunkIndex::all_values()
                             .map(|i| map_chunk.get_block_by_index(i))
                             .collect())
                     })?;
 
                 // Compare every entry against individual point reads
-                for index in 0..CHUNK_VOLUME {
-                    let offset = ChunkOffset::from_index(index);
+                for index in PackedChunkIndex::all_values() {
+                    let offset = ChunkOffset::from_packed_index(index);
                     let coord = chunk.with_offset(offset);
                     let point = gs.game_map().get_block(coord)?;
-                    assert_eq!(batch_ids[index], point, "mismatch at chunk offset {index}");
+                    assert_eq!(
+                        batch_ids[index.0 as usize], point,
+                        "mismatch at chunk offset {:?}",
+                        index
+                    );
                 }
 
                 anyhow::Ok(())
@@ -3592,22 +3645,22 @@ mod tests {
 
                 // Write a distinct block ID at every offset via bulk_write_chunk
                 gs.game_map().bulk_write_chunk(chunk, |map_chunk| {
-                    for index in 0..CHUNK_VOLUME {
-                        let offset = ChunkOffset::from_index(index);
-                        map_chunk.set_block(offset, BlockId(index as u32 + 1), None);
+                    for index in PackedChunkIndex::all_values() {
+                        let offset = ChunkOffset::from_packed_index(index);
+                        map_chunk.set_block(offset, BlockId(index.0 as u32 + 1), None);
                     }
                     Ok(())
                 })?;
 
                 // Verify via point reads before writeback
-                for index in 0..CHUNK_VOLUME {
-                    let offset = ChunkOffset::from_index(index);
+                for index in PackedChunkIndex::all_values() {
+                    let offset = ChunkOffset::from_packed_index(index);
                     let coord = chunk.with_offset(offset);
                     let block = gs.game_map().get_block(coord)?;
                     assert_eq!(
                         block,
-                        BlockId(index as u32 + 1),
-                        "pre-flush mismatch at chunk offset {index}"
+                        BlockId(index.0 as u32 + 1),
+                        "pre-flush mismatch at chunk offset {index:?}"
                     );
                 }
 
@@ -3615,14 +3668,14 @@ mod tests {
                 gs.game_map().purge_and_flush().unwrap();
 
                 // Verify the same values persist through writeback
-                for index in 0..CHUNK_VOLUME {
-                    let offset = ChunkOffset::from_index(index);
+                for index in PackedChunkIndex::all_values() {
+                    let offset = ChunkOffset::from_packed_index(index);
                     let coord = chunk.with_offset(offset);
                     let block = gs.game_map().get_block(coord)?;
                     assert_eq!(
                         block,
-                        BlockId(index as u32 + 1),
-                        "post-flush mismatch at chunk offset {index}"
+                        BlockId(index.0 as u32 + 1),
+                        "post-flush mismatch at chunk offset {index:?}"
                     );
                 }
 
@@ -3877,10 +3930,7 @@ mod tests {
                         map_chunk.set_block(ChunkOffset::new(5, 5, 5), BlockId(555), None);
 
                         // Read back what we just wrote, through the same MapChunk handle.
-                        assert_eq!(
-                            map_chunk.get_block_by_index(ChunkOffset::new(5, 5, 5).as_index()),
-                            BlockId(555)
-                        );
+                        assert_eq!(map_chunk.get_block(ChunkOffset::new(5, 5, 5)), BlockId(555));
 
                         // Read a block in the neighboring chunk via the ChunkNeighbors view.
                         assert_eq!(

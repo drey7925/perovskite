@@ -187,6 +187,10 @@ impl Server {
             });
         }
 
+        if cfg!(feature = "singleplayer-shared-buffers") {
+            tracing::warn!("Using shared buffers for singleplayer. This will save memory _only_ when actually playing singleplayer, while making the server slower. If not playing singleplayer, this wastes memory, too.");
+        }
+
         let perovskite_service =
             PerovskiteGameServer::new(PerovskiteGameServerImpl::new(self.game_state.clone()));
         let reflection_service = tonic_reflection::server::Builder::configure()

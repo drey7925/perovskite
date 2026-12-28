@@ -574,18 +574,37 @@ fn check_propagation_and_push<F>(
 }
 
 pub trait BlockIdStorage {
-    fn get(&self) -> BlockId;
+    fn read(&self) -> BlockId;
+    fn write(&mut self, block_id: BlockId);
 }
 impl BlockIdStorage for BlockId {
     #[inline(always)]
-    fn get(&self) -> BlockId {
+    fn read(&self) -> BlockId {
         *self
+    }
+    #[inline(always)]
+    fn write(&mut self, block_id: BlockId) {
+        *self = block_id;
     }
 }
 impl BlockIdStorage for AtomicU32 {
     #[inline(always)]
-    fn get(&self) -> BlockId {
+    fn read(&self) -> BlockId {
         self.load_block_relaxed()
+    }
+    #[inline(always)]
+    fn write(&mut self, block_id: BlockId) {
+        self.store_block_relaxed(block_id);
+    }
+}
+impl BlockIdStorage for u32 {
+    #[inline(always)]
+    fn read(&self) -> BlockId {
+        BlockId(*self)
+    }
+    #[inline(always)]
+    fn write(&mut self, block_id: BlockId) {
+        *self = block_id.0;
     }
 }
 
@@ -690,7 +709,7 @@ pub fn propagate_light_and_occlusion<const ENABLE_WEATHER: bool>(
                                 global_inbound_weather.get(x_fine as u8, z_fine as u8);
                             for (block_id, y_fine) in subslice
                                 .iter()
-                                .map(BlockIdStorage::get)
+                                .map(BlockIdStorage::read)
                                 .rev()
                                 .zip(y_fine_range.clone().rev())
                             {

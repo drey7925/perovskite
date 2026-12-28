@@ -1,10 +1,19 @@
 use std::{
     fmt::Debug,
-    sync::{atomic::AtomicUsize, Arc},
+    sync::{
+        atomic::{AtomicU32, AtomicUsize},
+        Arc,
+    },
     time::Instant,
 };
 
 use rand::Rng;
+
+use crate::{
+    block_id::AtomicBlockIdExt,
+    constants::{CHUNK_SIZE, CHUNK_VOLUME, PADDED_CHUNK_SIZE, PADDED_CHUNK_VOLUME},
+    vertical_occlusion::BlockIdStorage,
+};
 // TODO: Conditionally replace with a ZST based on a feature flag
 
 static TRACE_RATE_DENOMINATOR: AtomicUsize = AtomicUsize::new(1);
@@ -161,5 +170,43 @@ impl AtomicInstant {
             .unwrap();
         self.offset
             .store(offset, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Converts a flat unpadded CHUNK_VOLUME (network format) buffer to an in-memory buffer with padding
+/// (i.e. the encoding used by the client and singleplayer-configured server code).
+pub fn pad_chunk_buffer(
+    dst: &[AtomicU32; PADDED_CHUNK_VOLUME],
+    src: &[impl BlockIdStorage; CHUNK_VOLUME],
+) {
+    for i in 0..CHUNK_SIZE {
+        for j in 0..CHUNK_SIZE {
+            for k in 0..CHUNK_SIZE {
+                dst[(i + 1) * PADDED_CHUNK_SIZE * PADDED_CHUNK_SIZE
+                    + (j + 1) * PADDED_CHUNK_SIZE
+                    + (k + 1)]
+                    .store_block_relaxed(
+                        src[i * CHUNK_SIZE * CHUNK_SIZE + j * CHUNK_SIZE + k].read(),
+                    );
+            }
+        }
+    }
+}
+
+pub fn unpad_chunk_buffer(
+    dst: &mut [impl BlockIdStorage; CHUNK_VOLUME],
+    src: &[AtomicU32; PADDED_CHUNK_VOLUME],
+) {
+    for i in 0..CHUNK_SIZE {
+        for j in 0..CHUNK_SIZE {
+            for k in 0..CHUNK_SIZE {
+                dst[i * CHUNK_SIZE * CHUNK_SIZE + j * CHUNK_SIZE + k].write(
+                    src[(i + 1) * PADDED_CHUNK_SIZE * PADDED_CHUNK_SIZE
+                        + (j + 1) * PADDED_CHUNK_SIZE
+                        + (k + 1)]
+                        .load_block_relaxed(),
+                );
+            }
+        }
     }
 }

@@ -10,7 +10,7 @@ use perovskite_core::block_id::special_block_defs::AIR_ID;
 use perovskite_core::block_id::BlockId;
 use perovskite_core::constants::permissions::{PERFORMANCE_METRICS, WORLD_STATE};
 use perovskite_core::constants::CHUNK_VOLUME;
-use perovskite_core::coordinates::ChunkOffset;
+use perovskite_core::coordinates::{ChunkOffset, PackedChunkIndex};
 use perovskite_core::protocol::game_rpc::EntityTarget;
 use perovskite_core::util::TraceBuffer;
 use perovskite_core::{
@@ -748,10 +748,10 @@ impl ChatCommandHandler for ClearChunkCommandN {
         let start = Instant::now();
         for y in 0..self.0 {
             let c2 = chunk_coord.try_delta(0, -y, 0).context("Y out of range")?;
-            for index in 0..CHUNK_VOLUME {
-                let offset = ChunkOffset::from_index(index);
+            for index in PackedChunkIndex::all_values() {
+                let offset = ChunkOffset::from_packed_index(index);
                 let coord = c2.with_offset(offset);
-                let block = if index == 0 { BlockId(4096) } else { AIR_ID };
+                let block = if index.0 == 0 { BlockId(4096) } else { AIR_ID };
                 context.game_map().set_block(coord, block, None)?;
             }
         }
@@ -794,9 +794,9 @@ impl ChatCommandHandler for BatchClearNChunks {
                 let c2 = chunk_coord.try_delta(0, -y, 0).context("Y out of range")?;
 
                 context.game_map().bulk_write_chunk(c2, |chunk| {
-                    for index in 0..CHUNK_VOLUME {
-                        let offset = ChunkOffset::from_index(index);
-                        let block = if index == 0 { BlockId(4096) } else { AIR_ID };
+                    for index in PackedChunkIndex::all_values() {
+                        let offset = ChunkOffset::from_packed_index(index);
+                        let block = if index.0 == 0 { BlockId(4096) } else { AIR_ID };
                         chunk.set_block(offset, block, None);
                     }
                     Ok(())
@@ -841,8 +841,8 @@ impl ChatCommandHandler for PointReadNChunks {
         let mut checksum: u32 = 0;
         for y in 0..self.0 {
             let c2 = chunk_coord.try_delta(0, -y, 0).context("Y out of range")?;
-            for index in 0..CHUNK_VOLUME {
-                let offset = ChunkOffset::from_index(index);
+            for index in PackedChunkIndex::all_values() {
+                let offset = ChunkOffset::from_packed_index(index);
                 let coord = c2.with_offset(offset);
                 checksum = checksum.wrapping_add(context.game_map().get_block(coord)?.0);
             }
@@ -885,7 +885,7 @@ impl ChatCommandHandler for BatchReadNChunks {
         for y in 0..self.0 {
             let c2 = chunk_coord.try_delta(0, -y, 0).context("Y out of range")?;
             context.game_map().bulk_read_chunk(c2, |chunk_ref| {
-                for index in 0..CHUNK_VOLUME {
+                for index in PackedChunkIndex::all_values() {
                     checksum = checksum.wrapping_add(chunk_ref.get_block_by_index(index).0);
                 }
                 Ok(())
@@ -940,7 +940,7 @@ impl ChatCommandHandler for BulkClearSnowCommand {
                         None => continue,
                     };
                     context.game_map().bulk_write_chunk(cc, |chk| {
-                        for index in 0..CHUNK_VOLUME {
+                        for index in PackedChunkIndex::all_values() {
                             let block = chk.get_block_by_index(index);
                             if block.equals_ignore_variant(snow)
                                 || block.equals_ignore_variant(snow_block)

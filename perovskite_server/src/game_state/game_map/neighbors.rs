@@ -19,6 +19,7 @@ use perovskite_core::{
 };
 use smallvec::{smallvec, SmallVec};
 
+use crate::game_state::game_map::StorageIndex;
 use crate::{
     game_state::{blocks::BlockTypeManager, game_map::MapChunkHolder},
     BlockingRegionToken,
@@ -270,8 +271,10 @@ pub(super) fn build_neighbors<S: SyncBackend, L: SyncBackend>(
                                         let len = y_fine_range.end - y_fine_range.start;
 
                                         for offset in 0..len {
+                                            // always use a packed offset directly in the dst
                                             buf[dst_offset + offset as usize] = contents.block_ids
-                                                [src_offset + offset as usize]
+                                                [(src_offset.to_storage_offset())
+                                                    + (offset as usize)]
                                                 .load(Ordering::Relaxed);
                                         }
                                     }

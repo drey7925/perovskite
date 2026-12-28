@@ -1,7 +1,6 @@
 use super::MapChunk;
 use anyhow::Error;
 use perovskite_core::block_id::BlockId;
-use perovskite_core::constants::CHUNK_VOLUME;
 use perovskite_core::vertical_occlusion::{LightScratchpad, Occlusions};
 use rand::distributions::Bernoulli;
 use rand::prelude::Distribution;
@@ -17,7 +16,7 @@ use tracy_client::{plot, span};
 
 use crate::game_state::game_map::neighbors::{build_neighbors, ChunkNeighbors};
 use crate::game_state::game_map::{
-    MapChunkHolder, MapChunkInnerWriteGuard, WritebackReq, NUM_CHUNK_SHARDS,
+    MapChunkHolder, MapChunkInnerWriteGuard, StorageIndex, WritebackReq, NUM_CHUNK_SHARDS,
 };
 use crate::{run_handler, BlockingRegionToken, NonExhaustive};
 use perovskite_core::sync::{DefaultSyncBackend, GenericRwLock, SyncBackend};
@@ -27,7 +26,9 @@ use crate::game_state::event::{EventInitiator, HandlerContext, InitiatorState};
 use crate::game_state::GameState;
 
 use anyhow::{ensure, Context, Result};
-use perovskite_core::coordinates::{BlockCoordinate, ChunkCoordinate, ChunkOffset};
+use perovskite_core::coordinates::{
+    BlockCoordinate, ChunkCoordinate, ChunkOffset, PackedChunkIndex,
+};
 use tokio::{sync::mpsc, task::JoinHandle};
 
 pub struct TimerState {
@@ -861,8 +862,9 @@ impl GameMapTimer {
         let mut rng = rand::thread_rng();
         let sampler = Bernoulli::new(self.settings.per_block_probability)?;
         let map = game_state.game_map();
-        for i in 0..CHUNK_VOLUME {
-            let block_id = BlockId(chunk.block_ids[i].load(Ordering::Relaxed));
+        for index in PackedChunkIndex::all_values() {
+            let block_id =
+                BlockId(chunk.block_ids[index.to_storage_offset()].load(Ordering::Relaxed));
             assert!(holder
                 .block_bloom_filter
                 .maybe_contains(block_id.base_id() as u64));
@@ -870,7 +872,7 @@ impl GameMapTimer {
                 match self.run_per_block_callback(
                     holder,
                     &mut chunk,
-                    ChunkOffset::from_index(i),
+                    ChunkOffset::from_packed_index(index),
                     map,
                     coord,
                     game_state,
@@ -986,7 +988,7 @@ impl GameMapTimer {
         permit: &mut Option<mpsc::Permit<'_, WritebackReq>>,
         _token: &BlockingRegionToken,
     ) -> Result<()> {
-        let old_block_ids: Box<[u32; CHUNK_VOLUME]> = chunk.clone_block_ids();
+        let old_block_ids: Box<[u32; super::STORAGE_BUFFER_SIZE]> = chunk.clone_block_ids();
         let ctx = HandlerContext {
             tick: 0,
             initiator: EventInitiator::Engine,
@@ -1040,7 +1042,7 @@ impl GameMapTimer {
 
     fn reconcile_after_bulk_handler<S: SyncBackend>(
         &self,
-        old_block_ids: &[u32; CHUNK_VOLUME],
+        old_block_ids: &[u32; super::STORAGE_BUFFER_SIZE],
         chunk: &mut MapChunkInnerWriteGuard<'_, S>,
         holder: &MapChunkHolder<S>,
         game_state: &Arc<GameState>,
@@ -1051,9 +1053,12 @@ impl GameMapTimer {
         let mut seen_blocks = FxHashSet::default();
         let mut any_updated = false;
         let mut updates = vec![];
-        for i in 0..CHUNK_VOLUME {
-            let old_block_id = BlockId::from(old_block_ids[i]);
-            let new_block_id = BlockId::from(chunk.block_ids[i].load(Ordering::Relaxed));
+        for i in 0..super::CHUNK_VOLUME {
+            let i_index = PackedChunkIndex(i as u16);
+            let i_storage = i_index.to_storage_offset();
+
+            let old_block_id = BlockId::from(old_block_ids[i_storage]);
+            let new_block_id = BlockId::from(chunk.block_ids[i_storage].load(Ordering::Relaxed));
             let may_have_client_ext = game_state
                 .block_types()
                 .has_client_side_extended_data(new_block_id);
@@ -1067,12 +1072,14 @@ impl GameMapTimer {
                 }
                 chunk.dirty = true;
                 any_updated = true;
-                let new_ext = match chunk.extended_data.get(&(i as super::OffsetIndex)) {
+                let new_ext = match chunk.extended_data.get(&i_index) {
                     None => None,
                     Some(x) => {
                         if may_have_client_ext {
                             super::serialize_single_client_extended_data(
-                                chunk.coord.with_offset(ChunkOffset::from_index(i)),
+                                chunk
+                                    .coord
+                                    .with_offset(ChunkOffset::from_packed_index(i_index)),
                                 x,
                                 game_state.block_types(),
                                 new_block_id,
@@ -1084,7 +1091,7 @@ impl GameMapTimer {
                 };
                 if updates.len() < AGGREGATE_UPDATES_THRESHOLD {
                     let update = super::BlockUpdate {
-                        location: coord.with_offset(ChunkOffset::from_index(i)),
+                        location: coord.with_offset(ChunkOffset::from_packed_index(i_index)),
                         id: new_block_id,
                         old_id: old_block_id,
                         new_ext_data: new_ext,

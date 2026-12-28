@@ -153,6 +153,21 @@ impl std::ops::Sub for BlockCoordinate {
     }
 }
 
+#[derive(PartialEq, Eq, Hash, Clone, Copy, Debug)]
+#[repr(transparent)]
+pub struct PackedChunkIndex(pub u16);
+
+impl PackedChunkIndex {
+    /// Returns an iterator over all possible values of `PackedChunkIndex`.
+    ///
+    /// This will generally be in the order that provides the fastest iteration
+    /// through a chunk in memory.
+    #[inline]
+    pub fn all_values() -> impl Iterator<Item = PackedChunkIndex> {
+        (0..CHUNK_VOLUME as u16).map(PackedChunkIndex)
+    }
+}
+
 /// Represents an offset of a block within a chunk.
 ///
 /// The most cache-friendly iteration order has
@@ -182,16 +197,20 @@ impl ChunkOffset {
     #[inline(always)]
     const fn debug_check(&self) {}
 
+    /// The index of this block in a chunk.
     #[inline(always)]
-    pub const fn as_index(&self) -> usize {
+    pub const fn as_index(&self) -> PackedChunkIndex {
         self.debug_check();
         // The unusual order here is to provide a cache-friendly iteration order
         // for innermost loops that traverse vertically (since that is a common pattern for
         // lighting calculations).
-        CHUNK_SIZE * CHUNK_SIZE * (self.x as usize)
+        let raw = CHUNK_SIZE * CHUNK_SIZE * (self.x as usize)
             + CHUNK_SIZE * (self.z as usize)
-            + (self.y as usize)
+            + (self.y as usize);
+        PackedChunkIndex(raw as u16)
     }
+
+    #[deprecated = "use from_packed_index instead and pass a type-safe PackedChunkIndex"]
     #[inline]
     pub fn from_index(index: usize) -> ChunkOffset {
         assert!(index < CHUNK_VOLUME);
@@ -201,6 +220,17 @@ impl ChunkOffset {
             x: ((index / (CHUNK_SIZE * CHUNK_SIZE)) % CHUNK_SIZE) as u8,
         }
     }
+
+    #[inline]
+    pub fn from_packed_index(index: PackedChunkIndex) -> ChunkOffset {
+        assert!(index.0 < CHUNK_VOLUME as u16);
+        ChunkOffset {
+            y: ((index.0 as usize) % CHUNK_SIZE) as u8,
+            z: (((index.0 as usize) / CHUNK_SIZE) % CHUNK_SIZE) as u8,
+            x: (((index.0 as usize) / (CHUNK_SIZE * CHUNK_SIZE)) % CHUNK_SIZE) as u8,
+        }
+    }
+
     /// Returns Some() if self + the given offset is within the same chunk,
     /// or None if it falls outside the chunk.
     pub fn try_delta(&self, x: i8, y: i8, z: i8) -> Option<ChunkOffset> {

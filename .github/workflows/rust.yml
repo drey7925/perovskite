@@ -37,5 +37,7 @@ jobs:
       run: cargo +1.99 test --verbose -p perovskite_game_api --release
     - name: Test server
       run: cargo +1.99 test --verbose -p perovskite_server --release
+    - name: Test server (singleplayer memory optimization)
+      run: cargo +1.99 test --verbose -p perovskite_server --release --features=singleplayer-shared-buffers
     - name: Test client
       run: cargo +1.99 test --verbose -p perovskite_client --release

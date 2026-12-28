@@ -1,6 +1,6 @@
 use anyhow::{bail, Result};
 use cgmath::Vector3;
-use perovskite_core::coordinates::{BlockCoordinate, ChunkOffset};
+use perovskite_core::coordinates::{BlockCoordinate, ChunkOffset, PackedChunkIndex};
 use std::pin::Pin;
 
 use crate::game_state::{
@@ -30,9 +30,10 @@ impl CoroutineTester {
             for dz in -1..=1 {
                 for dy in -1..=1 {
                     if let Some(neighbor) = chunk.try_delta(dx, dy, dz) {
-                        let _ = gs
-                            .game_map()
-                            .get_block(neighbor.with_offset(ChunkOffset::from_index(0)))?;
+                        let _ =
+                            gs.game_map().get_block(neighbor.with_offset(
+                                ChunkOffset::from_packed_index(PackedChunkIndex(0)),
+                            ))?;
                     }
                 }
             }

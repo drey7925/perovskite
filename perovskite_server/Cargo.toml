@@ -105,6 +105,16 @@ test-support = ["googletest"]
 # Without real-server, use a minimal set of dependencies.
 real-server = ["rocksdb"]
 
+# Use a different in-memory layout for chunk data. This makes
+# local singleplayer more efficient, in exchange for some
+# extra memory usage and slower server operations.
+#
+# In particular, the server switches from a 131KiB chunk to a 157 KiB
+# chunk that can be directly shared with the client when running in the
+# same process. If not running in that same process, you just pay that memory
+# overhead and more complex indexing for no benefit.
+singleplayer-shared-buffers = []
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(tokio_unstable)',
