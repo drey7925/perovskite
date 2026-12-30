@@ -32,6 +32,8 @@ pub mod player;
 pub mod tests;
 
 use crate::database::{GameDatabase, KeySpace};
+use crate::network_server::grpc_service::PerovskiteGameServerImpl;
+use crate::network_server::AuthMode;
 use anyhow::{bail, Result};
 use integer_encoding::VarInt;
 use log::{info, warn};
@@ -282,7 +284,7 @@ impl GameState {
 
     // Shut down things that handle events (e.g. map, database)
     // and wait for them to safely flush data.
-    pub(crate) async fn shut_down(&self) -> Result<()> {
+    pub async fn shut_down(&self) -> Result<()> {
         put_double_meta_value(
             self.database.as_ref(),
             b"time_of_day",
@@ -481,6 +483,12 @@ impl GameState {
                 .map(|x| *x as u64)
                 .collect(),
         }
+    }
+
+    /// Creates an RPC implementation that can be used to drive RPC logic without running a server.
+    /// This must be run within some tokio runtime, e.g. a singleplayer client's.
+    pub fn make_stubs(self: Arc<Self>, auth_mode: AuthMode) -> PerovskiteGameServerImpl {
+        PerovskiteGameServerImpl::new(self, auth_mode)
     }
 }
 

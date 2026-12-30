@@ -185,19 +185,19 @@ pub(crate) async fn connect_with_progress(
                         some config seeded into its settings file, etc.
                      */
                     log::info!("todo this is hacky, player needs to configure the game and it needs to be persistent");
-                    let (server, _path) = tokio::task::block_in_place(|| -> anyhow::Result<_> {
+                    let (gs, _path) = tokio::task::block_in_place(|| -> anyhow::Result<_> {
                         let (mut game, path) = GameBuilder::testonly_in_memory(None)?;
                         perovskite_game_api::configure_default_game(&mut game)?;
-                        let server = game.into_server()?;
-                        Ok((server, path))
+                        let gs = game.into_game_state()?;
+                        Ok((gs, path))
                     })?;
 
-                    let stub = server.make_stubs(Some(AuthMode::InsecureAllowUnauthenticated));
+                    let stub = gs.clone().make_stubs(AuthMode::InsecureAllowUnauthenticated);
                     let cancel_clone = cancel.clone();
                     tokio::task::spawn(async move {
                         cancel_clone.cancelled().await;
                         log::info!("Singleplayer server shutting down");
-                        match server.shut_down_async().await {
+                        match gs.shut_down().await {
                             Ok(_v) => log::info!("Singleplayer server shut down successfully"),
                             Err(e) => {
                                 log::error!("Singleplayer server shut down with error: {}", e)

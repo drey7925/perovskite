@@ -257,15 +257,6 @@ impl Server {
             .with_context(|| "Tonic server error")
     }
 
-    /// Creates an RPC implementation that can be used to drive RPC logic without running a server.
-    /// This must be run within some tokio runtime, e.g. a singleplayer client's.
-    pub fn make_stubs(&self, override_auth_mode: Option<AuthMode>) -> PerovskiteGameServerImpl {
-        PerovskiteGameServerImpl::new(
-            self.game_state.clone(),
-            override_auth_mode.unwrap_or(self.settings.network_auth_mode),
-        )
-    }
-
     /// Runs a task in the server's runtime.
     /// This happens on the current thread, as a blocking call. The server's main
     /// Tokio runtime will be entered, so async tasks can be spawned and awaited
@@ -453,7 +444,6 @@ impl Drop for Server {
 }
 
 pub struct ServerBuilder {
-    runtime: tokio::runtime::Runtime,
     db: Arc<dyn GameDatabase>,
     blocks: BlockTypeManager,
     entities: EntityTypeManager,
@@ -538,9 +528,6 @@ impl ServerBuilder {
         let items = ItemManager::new()?;
         let media = MediaManager::new();
         Ok(ServerBuilder {
-            runtime: tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?,
             db,
             blocks,
             entities,
@@ -647,13 +634,9 @@ impl ServerBuilder {
         self.mapgen = Some(Box::new(mapgen))
     }
 
-    pub fn build(mut self) -> Result<Server> {
-        set_trace_rate_denominator(self.args.trace_rate_denominator);
-        let addr = SocketAddr::new(
-            // Bind to all interfaces (v4 and v6) by default
-            self.args.bind_addr.unwrap_or(IpAddr::from_str("::")?),
-            self.args.port,
-        );
+    pub fn build_game_state(mut self) -> Result<Arc<GameState>> {
+        self.blocks.pre_build()?;
+
         self.blocks.pre_build()?;
         let blocks = Arc::new(self.blocks);
         let startup_counter = advance_startup_counter(self.db.as_ref())?;
@@ -662,9 +645,8 @@ impl ServerBuilder {
         self.entities.pre_build()?;
         self.entities.save_to(self.db.as_ref(), startup_counter)?;
 
-        let _rt_guard = self.runtime.enter();
         let game_state = GameState::new(
-            self.args.clone(),
+            self.args,
             self.db,
             blocks,
             self.entities,
@@ -686,23 +668,39 @@ impl ServerBuilder {
         for action in self.startup_actions {
             action(&game_state)?;
         }
+        Ok(game_state)
+    }
 
-        let tls_config = Self::build_tls_config(self.args.data_dir)?;
+    pub fn build_server(self) -> Result<Server> {
+        set_trace_rate_denominator(self.args.trace_rate_denominator);
+        let addr = SocketAddr::new(
+            // Bind to all interfaces (v4 and v6) by default
+            self.args.bind_addr.unwrap_or(IpAddr::from_str("::")?),
+            self.args.port,
+        );
+        let tls_config = Self::build_tls_config(self.args.data_dir.clone())?;
+        let enable_debug_interface = self.args.enable_debug_interface;
+        let network_auth_mode = if self.args.insecure_no_auth {
+            tracing::warn!("Server started with --insecure-no-auth; network clients with empty opaque_request skip authentication!");
+            AuthMode::InsecureAllowUnauthenticated
+        } else {
+            AuthMode::RequireOpaque
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        let _rt_guard = runtime.enter();
+
+        let game_state = self.build_game_state()?;
+
         Server::new(
-            self.runtime,
+            runtime,
             game_state,
             ServerSettings {
                 bind_address: addr,
                 tls_config,
-                enable_debug_interface: self.args.enable_debug_interface,
-                network_auth_mode: if self.args.insecure_no_auth {
-                    tracing::warn!(
-                        "Server started with --insecure-no-auth; network clients with empty opaque_request skip authentication!"
-                    );
-                    AuthMode::InsecureAllowUnauthenticated
-                } else {
-                    AuthMode::RequireOpaque
-                },
+                enable_debug_interface,
+                network_auth_mode,
             },
         )
     }

@@ -474,14 +474,21 @@ impl GameBuilder {
     /// Run the game server. This function will block until the server is stopped.
     pub fn run_game_server(mut self) -> Result<()> {
         self.pre_build()?;
-        self.inner.build()?.serve()
+        self.inner.build_server()?.serve()
     }
 
     /// Builds a server, but does not yet serve. [Server::serve()] can be used to actually
     /// serve once ready.
     pub fn into_server(mut self) -> Result<Server> {
         self.pre_build()?;
-        self.inner.build()
+        self.inner.build_server()
+    }
+
+    /// Consumes the game builder and returns a game state. This does not build a server or
+    /// drive a network server loop. This must be called with a tokio runtime already available.
+    pub fn into_game_state(mut self) -> Result<Arc<GameState>> {
+        self.pre_build()?;
+        self.inner.build_game_state()
     }
 
     /// Starts a server, runs a task in it, and returns. This is meant for unit-testing
@@ -490,7 +497,7 @@ impl GameBuilder {
         task: impl FnOnce(&GameState) -> Result<T>,
     ) -> Result<T> {
         self.pre_build()?;
-        let server = self.inner.build()?;
+        let server = self.inner.build_server()?;
         server.run_task_in_server(task)
     }
 

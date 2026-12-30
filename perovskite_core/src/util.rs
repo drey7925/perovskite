@@ -18,7 +18,7 @@ use crate::{
 };
 // TODO: Conditionally replace with a ZST based on a feature flag
 
-static TRACE_RATE_DENOMINATOR: AtomicUsize = AtomicUsize::new(1);
+static TRACE_RATE_DENOMINATOR: AtomicUsize = AtomicUsize::new(1048576);
 
 pub fn set_trace_rate_denominator(val: usize) {
     TRACE_RATE_DENOMINATOR.store(val, std::sync::atomic::Ordering::Relaxed);
