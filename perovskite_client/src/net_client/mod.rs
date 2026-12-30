@@ -21,9 +21,11 @@ use anyhow::{anyhow, bail, Context, Error, Result};
 
 use arc_swap::ArcSwap;
 
+use futures::StreamExt;
 use perovskite_core::protocol::game_rpc::{
     server_login_response, GetAudioDefsRequest, ServerLoginResponse,
 };
+use perovskite_core::protocol_stubs::PerovskiteGrpcStub;
 use perovskite_core::{
     auth::PerovskiteOpaqueAuth,
     protocol::game_rpc::{
@@ -33,14 +35,15 @@ use perovskite_core::{
         StreamToServer,
     },
 };
+use perovskite_game_api::game_builder::GameBuilder;
+use perovskite_game_api::server_exports::AuthMode;
 use rand::rngs::OsRng;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::block_in_place;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::ClientTlsConfig;
-use tonic::IntoRequest;
-use tonic::{async_trait, transport::Channel, Request, Streaming};
+use tonic::{async_trait, transport::Channel, Request};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::client_state::chunk::ChunkManager;
@@ -64,6 +67,38 @@ pub(crate) mod mesh_worker;
 const MIN_PROTOCOL_VERSION: u32 = 11;
 const MAX_PROTOCOL_VERSION: u32 = 11;
 
+pub(crate) enum ConnectionTarget {
+    Grpc {
+        host: String,
+    },
+    SingleplayerInProcess {
+        // more fields to come...
+    },
+}
+impl ConnectionTarget {
+    pub(crate) fn short_target_str(&self) -> &str {
+        match self {
+            ConnectionTarget::Grpc { host, .. } => host.as_str(),
+            ConnectionTarget::SingleplayerInProcess { .. } => "[singleplayer]",
+        }
+    }
+}
+
+pub(crate) enum AuthData {
+    OpaqueLogin { user: String, pass: String },
+    OpaqueRegister { user: String, pass: String },
+    InsecureNoAuth { user: String },
+}
+impl AuthData {
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            AuthData::OpaqueLogin { .. } => "OPAQUE Login",
+            AuthData::OpaqueRegister { .. } => "OPAQUE Registration",
+            AuthData::InsecureNoAuth { .. } => "Null",
+        }
+    }
+}
+
 async fn connect_grpc(server_addr: String) -> Result<PerovskiteGameClient<Channel>> {
     let tls = ClientTlsConfig::new()
         .with_native_roots()
@@ -78,13 +113,13 @@ async fn connect_grpc(server_addr: String) -> Result<PerovskiteGameClient<Channe
     Ok(PerovskiteGameClient::new(channel))
 }
 
-pub(crate) trait WithVersionHeaders {
-    fn with_version_headers(self) -> Self;
+pub(crate) trait WithVersionHeaders: Sized {
+    fn into_versioned_request(self) -> Request<Self>;
 }
 
-impl<T> WithVersionHeaders for Request<T> {
-    fn with_version_headers(self) -> Self {
-        let mut request = self;
+impl<T> WithVersionHeaders for T {
+    fn into_versioned_request(self) -> Request<T> {
+        let mut request = Request::new(self);
         request.metadata_mut().append(
             perovskite_core::protocol::MIN_VERSION_HEADER,
             MIN_PROTOCOL_VERSION.to_string().try_into().unwrap(),
@@ -96,30 +131,104 @@ impl<T> WithVersionHeaders for Request<T> {
         request
     }
 }
-pub(crate) async fn connect_game(
+pub(crate) async fn make_grpc_stub(
     server_addr: String,
-    username: String,
-    password: String,
-    register: bool,
-    settings: Arc<ArcSwap<GameSettings>>,
-    vk_ctx: Arc<VulkanContext>,
     progress: &mut watch::Sender<LoadingProgress>,
-    cancel: CancellationToken,
-    insecure_no_auth: bool,
-) -> Result<Arc<ClientState>> {
+) -> Result<PerovskiteGameClient<Channel>> {
     progress.send_modify(|p| {
         p.begin(LoadingComponent::GrpcTransport, "Connecting to server...");
     });
     log::info!("Connecting to {}...", &server_addr);
-    let mut connection = connect_grpc(server_addr.clone())
+    Ok(connect_grpc(server_addr.clone())
         .await?
-        .max_decoding_message_size(1024 * 1024 * 256);
+        .max_decoding_message_size(1024 * 1024 * 256))
+}
 
+pub(crate) struct ConnectionRequest {
+    pub(crate) target: ConnectionTarget,
+    pub(crate) auth_data: AuthData,
+    pub(crate) progress: watch::Sender<LoadingProgress>,
+    pub(crate) result: oneshot::Sender<Result<Option<Arc<ClientState>>>>,
+    pub(crate) cancellation: CancellationToken,
+}
+
+pub(crate) async fn connect_with_progress(
+    ctx: Arc<VulkanContext>,
+    settings: Arc<ArcSwap<GameSettings>>,
+    target: ConnectionTarget,
+    auth_data: AuthData,
+    mut progress: watch::Sender<LoadingProgress>,
+    cancel: CancellationToken,
+) -> Result<Option<Arc<ClientState>>> {
+    let addr_for_status = target.short_target_str().to_string();
+    progress.send_modify(|p| {
+        p.server_addr = addr_for_status.clone();
+        p.set_status(format!("Connecting to {}", addr_for_status));
+    });
+    let connect_outcome = cancel
+    .clone()
+        .run_until_cancelled(async move {
+            match target {
+                ConnectionTarget::Grpc { host } => {
+                    let stub = make_grpc_stub(host, &mut progress).await?;
+                    connect_to_game(stub, auth_data, settings, ctx, &mut progress, cancel).await
+                }
+                ConnectionTarget::SingleplayerInProcess {} => {
+                    /* still remaining:
+                    
+                    - Shutdown safety. rn we get panics because of overlapping runtimes, being in an async
+                        context when dropping the server, etc. Either put it on its own thread, or have a way to start
+                        a game-state using the existing parent runtime. Better yet, maybe server can stop owning its
+                        own runtime, and have the caller bring a runtime in all cases (or the test helpers can bring
+                        a runtime, #[tokio::test(flavor = "multi_thread")], etc)
+                    - this singleplayer world is just in-memory, not configured, etc. We want an actual world selectorm
+                        some config seeded into its settings file, etc.
+                     */
+                    log::info!("todo this is hacky, player needs to configure the game and it needs to be persistent");
+                    let (server, _path) = tokio::task::block_in_place(|| -> anyhow::Result<_> {
+                        let (mut game, path) = GameBuilder::testonly_in_memory(None)?;
+                        perovskite_game_api::configure_default_game(&mut game)?;
+                        let server = game.into_server()?;
+                        Ok((server, path))
+                    })?;
+
+                    let stub = server.make_stubs(Some(AuthMode::InsecureAllowUnauthenticated));
+                    let cancel_clone = cancel.clone();
+                    tokio::task::spawn(async move {
+                        cancel_clone.cancelled().await;
+                        log::info!("Singleplayer server shutting down");
+                        match server.shut_down_async().await {
+                            Ok(_v) => log::info!("Singleplayer server shut down successfully"),
+                            Err(e) => {
+                                log::error!("Singleplayer server shut down with error: {}", e)
+                            }
+                        }
+                    });
+                    connect_to_game(stub, auth_data, settings, ctx, &mut progress, cancel).await
+                }
+            }
+        })
+        .await;
+    match connect_outcome {
+        None => Ok(None),
+        Some(maybe_state) => Ok(Some(maybe_state?)),
+    }
+}
+
+pub(crate) async fn connect_to_game<T: PerovskiteGrpcStub>(
+    mut client_stub: T,
+    auth_data: AuthData,
+    settings: Arc<ArcSwap<GameSettings>>,
+    vk_ctx: Arc<VulkanContext>,
+    progress: &mut watch::Sender<LoadingProgress>,
+    cancel: CancellationToken,
+) -> Result<Arc<ClientState>> {
     // todo tune depth
     let (tx_send, tx_recv) = mpsc::channel(4);
 
-    let request = Request::new(ReceiverStream::new(tx_recv));
-    let mut stream = connection.game_stream(request).await?.into_inner();
+    let mut stream = client_stub
+        .game_stream(ReceiverStream::new(tx_recv))
+        .await?;
     progress.send_modify(|p| {
         p.finish(
             LoadingComponent::GrpcTransport,
@@ -129,18 +238,11 @@ pub(crate) async fn connect_game(
     });
     log::info!("Logging into server...");
 
+    let auth_name = auth_data.name().to_string();
     let AuthSuccess {
         protocol_version,
         tick: initial_tick,
-    } = do_auth_handshake(
-        &tx_send,
-        &mut stream,
-        username,
-        password,
-        register,
-        insecure_no_auth,
-    )
-    .await?;
+    } = do_auth_handshake(&tx_send, &mut stream, auth_data).await?;
 
     let timekeeper = Arc::new(Timekeeper::new(initial_tick));
 
@@ -157,16 +259,11 @@ pub(crate) async fn connect_game(
         )
     }
     log::info!(
-        "Connection to {} established with protocol version {}",
-        &server_addr,
+        "Connection established with protocol version {}",
         protocol_version
     );
 
-    let auth_label = if insecure_no_auth {
-        format!("no-auth v{protocol_version}")
-    } else {
-        format!("OPAQUE v{protocol_version}")
-    };
+    let auth_label = format!("auth: {auth_name}; game: {protocol_version}");
     progress.send_modify(|p| {
         p.finish(LoadingComponent::AuthHandshake, Some(auth_label));
         p.begin(LoadingComponent::MediaCache, "Fetching media list...");
@@ -176,12 +273,8 @@ pub(crate) async fn connect_game(
         let mut all_media = Vec::new();
         let mut pagination_token = 0u64;
         loop {
-            let resp = connection
-                .list_media(
-                    ListMediaRequest { pagination_token }
-                        .into_request()
-                        .with_version_headers(),
-                )
+            let resp = client_stub
+                .list_media(ListMediaRequest { pagination_token }.into_versioned_request())
                 .await?
                 .into_inner();
             all_media.extend(resp.media);
@@ -198,7 +291,7 @@ pub(crate) async fn connect_game(
     };
     let media_count = media_list.media.len();
     let texture_loader = GrpcTextureLoader {
-        connection: connection.clone(),
+        connection: client_stub.clone(),
     };
     let mut cache_manager = CacheManager::new(media_list, Box::new(texture_loader))?;
 
@@ -214,12 +307,8 @@ pub(crate) async fn connect_game(
         let mut all = Vec::new();
         let mut pagination_token = 0u64;
         loop {
-            let resp = connection
-                .get_block_defs(
-                    GetBlockDefsRequest { pagination_token }
-                        .into_request()
-                        .with_version_headers(),
-                )
+            let resp = client_stub
+                .get_block_defs(GetBlockDefsRequest { pagination_token }.into_versioned_request())
                 .await?
                 .into_inner();
             all.extend(resp.block_types);
@@ -284,12 +373,8 @@ pub(crate) async fn connect_game(
         let mut all = Vec::new();
         let mut pagination_token = 0u64;
         loop {
-            let resp = connection
-                .get_item_defs(
-                    GetItemDefsRequest { pagination_token }
-                        .into_request()
-                        .with_version_headers(),
-                )
+            let resp = client_stub
+                .get_item_defs(GetItemDefsRequest { pagination_token }.into_versioned_request())
                 .await?
                 .into_inner();
             all.extend(resp.item_defs);
@@ -330,12 +415,8 @@ pub(crate) async fn connect_game(
         let mut all = Vec::new();
         let mut pagination_token = 0u64;
         loop {
-            let resp = connection
-                .get_entity_defs(
-                    GetEntityDefsRequest { pagination_token }
-                        .into_request()
-                        .with_version_headers(),
-                )
+            let resp = client_stub
+                .get_entity_defs(GetEntityDefsRequest { pagination_token }.into_versioned_request())
                 .await?
                 .into_inner();
             all.extend(resp.entity_defs);
@@ -363,12 +444,8 @@ pub(crate) async fn connect_game(
         let mut all = Vec::new();
         let mut pagination_token = 0u64;
         loop {
-            let resp = connection
-                .get_audio_defs(
-                    GetAudioDefsRequest { pagination_token }
-                        .into_request()
-                        .with_version_headers(),
-                )
+            let resp = client_stub
+                .get_audio_defs(GetAudioDefsRequest { pagination_token }.into_versioned_request())
                 .await?
                 .into_inner();
             all.extend(resp.sampled_sounds);
@@ -409,9 +486,7 @@ pub(crate) async fn connect_game(
 
     let client_state = Arc::new(ClientState::new(
         settings,
-        // Do not allow cancellation within the client state itself (e.g. from a crash) to cancel
-        // the token representing the user's attempt to make a connection
-        cancel.child_token(),
+        cancel,
         block_types,
         chunks,
         items,
@@ -507,26 +582,24 @@ struct AuthSuccess {
 
 async fn do_auth_handshake(
     tx: &mpsc::Sender<StreamToServer>,
-    rx: &mut Streaming<StreamToClient>,
-    username: String,
-    password: String,
-    register: bool,
-    insecure_no_auth: bool,
+    rx: &mut (impl tokio_stream::Stream<Item = tonic::Result<StreamToClient>> + Unpin),
+    auth_data: AuthData,
 ) -> Result<AuthSuccess> {
-    if insecure_no_auth {
-        do_insecure_no_auth_handshake(tx, rx, username, register).await
-    } else if register {
-        do_register_handshake(tx, rx, username, normalize_password(password)).await
-    } else {
-        do_login_handshake(tx, rx, username, normalize_password(password)).await
+    match auth_data {
+        AuthData::InsecureNoAuth { user } => do_insecure_no_auth_handshake(tx, rx, user).await,
+        AuthData::OpaqueLogin { user, pass } => {
+            do_login_handshake(tx, rx, user, normalize_password(pass)).await
+        }
+        AuthData::OpaqueRegister { user, pass } => {
+            do_register_handshake(tx, rx, user, normalize_password(pass)).await
+        }
     }
 }
 
 async fn do_insecure_no_auth_handshake(
     tx: &mpsc::Sender<StreamToServer>,
-    rx: &mut Streaming<StreamToClient>,
+    rx: &mut (impl tokio_stream::Stream<Item = tonic::Result<StreamToClient>> + Unpin),
     username: String,
-    register: bool,
 ) -> Result<AuthSuccess> {
     log::warn!(
         "Connecting with --insecure-no-auth for user {}; skipping OPAQUE authentication",
@@ -537,7 +610,7 @@ async fn do_insecure_no_auth_handshake(
         client_tick: 0,
         client_message: Some(ClientMessage::StartAuthentication(StartAuth {
             username,
-            register,
+            register: false,
             opaque_request: Vec::new(),
             min_protocol_version: MIN_PROTOCOL_VERSION,
             max_protocol_version: MAX_PROTOCOL_VERSION,
@@ -545,45 +618,49 @@ async fn do_insecure_no_auth_handshake(
         want_performance_metrics: false,
     })
     .await?;
-    match rx.message().await? {
-        Some(StreamToClient {
+    match rx.next().await {
+        Some(Ok(StreamToClient {
             server_message: Some(ServerMessage::AuthSuccess(success)),
             tick,
             ..
-        }) => Ok(AuthSuccess {
+        })) => Ok(AuthSuccess {
             protocol_version: success.effective_protocol_version,
             tick,
         }),
-        Some(StreamToClient {
+        Some(Ok(StreamToClient {
             server_message: Some(ServerMessage::ServerRegistrationResponse(_)),
             ..
-        }) => bail!(
+        })) => bail!(
             "Server requested OPAQUE registration; does the server have --insecure-no-auth enabled?"
         ),
-        Some(StreamToClient {
+        Some(Ok(StreamToClient {
             server_message: Some(ServerMessage::ServerLoginResponse(_)),
             ..
-        }) => {
+        })) => {
             bail!("Server requested OPAQUE login; does the server have --insecure-no-auth enabled?")
         }
-        Some(x) => {
+        Some(Ok(x)) => {
             bail!("Server sent an unexpected message instead of confirming auth success: {x:?}")
         }
+        Some(Err(e)) => bail!("Server sent an error instead of confirming auth success: {e:?}"),
         None => bail!("Server disconnected before confirming auth success"),
     }
 }
 
 async fn do_register_handshake(
     tx: &mpsc::Sender<StreamToServer>,
-    rx: &mut Streaming<StreamToClient>,
+    rx: &mut (impl tokio_stream::Stream<Item = tonic::Result<StreamToClient>> + Unpin),
     username: String,
     password: String,
 ) -> Result<AuthSuccess> {
     let mut client_rng = OsRng;
-    let client_state = opaque4::ClientRegistration::<PerovskiteOpaqueAuth>::start(
-        &mut client_rng,
-        password.as_bytes(),
-    )
+    // block in place since argon2 is slow (intentionally)
+    let client_state = tokio::task::block_in_place(|| {
+        opaque4::ClientRegistration::<PerovskiteOpaqueAuth>::start(
+            &mut client_rng,
+            password.as_bytes(),
+        )
+    })
     .map_err(|e| Error::msg(format!("OPAQUE ClientRegistration start failed: {e:?}")))?;
     tx.send(StreamToServer {
         sequence: 0,
@@ -598,18 +675,19 @@ async fn do_register_handshake(
         want_performance_metrics: false,
     })
     .await?;
-    let registration_response = match rx.message().await? {
-        Some(StreamToClient {
+    let registration_response = match rx.next().await {
+        Some(Ok(StreamToClient {
             server_message: Some(ServerMessage::ServerRegistrationResponse(resp)),
             ..
-        }) => opaque4::RegistrationResponse::deserialize(&resp).map_err(|e| {
+        })) => opaque4::RegistrationResponse::deserialize(&resp).map_err(|e| {
             Error::msg(format!(
                 "OPAQUE RegistrationResponse couldn't be decoded: {e:?}"
             ))
         })?,
-        Some(x) => bail!(
+        Some(Ok(x)) => bail!(
             "Server sent an unexpected message in response to the registration request: {x:?}"
         ),
+        Some(Err(e)) => bail!("Server sent an error instead of finishing registration: {e:?}"),
         None => bail!("Server disconnected before finishing registration"),
     };
     let finish_registration_result = client_state
@@ -630,32 +708,36 @@ async fn do_register_handshake(
         want_performance_metrics: false,
     })
     .await?;
-    match rx.message().await? {
-        Some(StreamToClient {
+    match rx.next().await {
+        Some(Ok(StreamToClient {
             server_message: Some(ServerMessage::AuthSuccess(success)),
             tick,
             ..
-        }) => Ok(AuthSuccess {
+        })) => Ok(AuthSuccess {
             protocol_version: success.effective_protocol_version,
             tick,
         }),
-        Some(x) => {
+        Some(Ok(x)) => {
             bail!("Server sent an unexpected message instead of confirming auth success: {x:?}")
         }
+        Some(Err(e)) => bail!("Server sent an error instead of confirming auth success: {e:?}"),
         None => bail!("Server disconnected before confirming auth success"),
     }
 }
 
 async fn do_login_handshake(
     tx: &mpsc::Sender<StreamToServer>,
-    rx: &mut Streaming<StreamToClient>,
+    rx: &mut (impl tokio_stream::Stream<Item = tonic::Result<StreamToClient>> + Unpin),
     username: String,
     password: String,
 ) -> Result<AuthSuccess> {
     let mut client_rng = OsRng;
-    let client_state =
+    // block in place since argon2 is slow (intentionally)
+    let client_state = tokio::task::block_in_place(|| {
         opaque4::ClientLogin::<PerovskiteOpaqueAuth>::start(&mut client_rng, password.as_bytes())
-            .map_err(|e| Error::msg(format!("OPAQUE ClientLogin start failed: {e:?}")))?;
+    })
+    .map_err(|e| Error::msg(format!("OPAQUE ClientLogin start failed: {e:?}")))?;
+
     tx.send(StreamToServer {
         sequence: 0,
         client_tick: 0,
@@ -669,28 +751,29 @@ async fn do_login_handshake(
         want_performance_metrics: false,
     })
     .await?;
-    let registration_response = match rx.message().await? {
-        Some(StreamToClient {
+    let login_response = match rx.next().await {
+        Some(Ok(StreamToClient {
             server_message:
                 Some(ServerMessage::ServerLoginResponse(ServerLoginResponse {
                     login_result: Some(server_login_response::LoginResult::RawOpaque4Response(resp)),
                 })),
             ..
-        }) => opaque4::CredentialResponse::deserialize(&resp).map_err(|e| {
+        })) => opaque4::CredentialResponse::deserialize(&resp).map_err(|e| {
             Error::msg(format!(
                 "OPAQUE login CredentialResponse couldn't be decoded: {e:?}"
             ))
         })?,
-        Some(StreamToClient {
+        Some(Ok(StreamToClient {
             server_message:
                 Some(ServerMessage::ServerLoginResponse(ServerLoginResponse {
                     login_result: Some(server_login_response::LoginResult::DoLegacyOpaque2(true)),
                 })),
             ..
-        }) => return legacy_opaque2::do_legacy_login_handshake(tx, rx, username, password).await,
-        Some(x) => {
+        })) => return legacy_opaque2::do_legacy_login_handshake(tx, rx, username, password).await,
+        Some(Ok(x)) => {
             bail!("Server sent an unexpected message in response to the login request: {x:?}")
         }
+        Some(Err(e)) => bail!("Server sent an error instead of finishing login: {e:?}"),
         None => bail!("Server disconnected before finishing login"),
     };
     let finish_login_result = client_state
@@ -698,7 +781,7 @@ async fn do_login_handshake(
         .finish(
             &mut client_rng,
             password.as_bytes(),
-            registration_response,
+            login_response,
             opaque4::ClientLoginFinishParameters::default(),
         )
         .map_err(|e| Error::msg(format!("OPAQUE ClientLogin finish failed: {e:?}")))?;
@@ -712,12 +795,12 @@ async fn do_login_handshake(
     })
     .await?;
 
-    match rx.message().await? {
-        Some(StreamToClient {
+    match rx.next().await {
+        Some(Ok(StreamToClient {
             server_message: Some(ServerMessage::AuthSuccess(success)),
             tick,
             ..
-        }) => Ok(AuthSuccess {
+        })) => Ok(AuthSuccess {
             protocol_version: success.effective_protocol_version,
             tick,
         }),
@@ -729,18 +812,21 @@ async fn do_login_handshake(
 }
 
 #[derive(Clone)]
-struct GrpcTextureLoader {
-    connection: PerovskiteGameClient<Channel>,
+struct GrpcTextureLoader<T: PerovskiteGrpcStub> {
+    connection: T,
 }
 #[async_trait]
-impl AsyncMediaLoader for GrpcTextureLoader {
+impl<T: PerovskiteGrpcStub> AsyncMediaLoader for GrpcTextureLoader<T> {
     async fn load_media(&mut self, tex_name: &str) -> Result<Vec<u8>> {
         log::info!("Loading resource {}", tex_name);
         let resp = self
             .connection
-            .get_media(GetMediaRequest {
-                media_name: tex_name.to_string(),
-            })
+            .get_media(
+                GetMediaRequest {
+                    media_name: tex_name.to_string(),
+                }
+                .into_versioned_request(),
+            )
             .await?;
         Ok(resp.into_inner().media)
     }
@@ -752,6 +838,7 @@ pub(crate) trait AsyncMediaLoader {
 }
 
 mod legacy_opaque2 {
+    use futures::StreamExt;
     use perovskite_core::{
         auth::LegacyPerovskiteOpaqueAuth,
         protocol::game_rpc::{
@@ -764,11 +851,10 @@ mod legacy_opaque2 {
     use anyhow::{bail, Error, Result};
     use rand::rngs::OsRng;
     use tokio::sync::mpsc;
-    use tonic::Streaming;
 
     pub(super) async fn do_legacy_login_handshake(
         tx: &mpsc::Sender<StreamToServer>,
-        rx: &mut Streaming<StreamToClient>,
+        rx: &mut (impl tokio_stream::Stream<Item = tonic::Result<StreamToClient>> + Unpin),
         username: String,
         password: String,
     ) -> Result<AuthSuccess> {
@@ -788,22 +874,23 @@ mod legacy_opaque2 {
             want_performance_metrics: false,
         })
         .await?;
-        let registration_response = match rx.message().await? {
-            Some(StreamToClient {
+        let registration_response = match rx.next().await {
+            Some(Ok(StreamToClient {
                 server_message:
                     Some(ServerMessage::ServerLoginResponse(ServerLoginResponse {
                         login_result:
                             Some(server_login_response::LoginResult::RawOpaque2Response(resp)),
                     })),
                 ..
-            }) => opaque2::CredentialResponse::deserialize(&resp).map_err(|e| {
+            })) => opaque2::CredentialResponse::deserialize(&resp).map_err(|e| {
                 Error::msg(format!(
                     "OPAQUE login CredentialResponse couldn't be decoded: {e:?}"
                 ))
             })?,
-            Some(x) => {
+            Some(Ok(x)) => {
                 bail!("Server sent an unexpected message in response to the login request: {x:?}")
             }
+            Some(Err(e)) => bail!("Server sent an error instead of finishing login: {e:?}"),
             None => bail!("Server disconnected before finishing login"),
         };
         let finish_login_result = client_state
@@ -824,18 +911,19 @@ mod legacy_opaque2 {
         })
         .await?;
 
-        match rx.message().await? {
-            Some(StreamToClient {
+        match rx.next().await {
+            Some(Ok(StreamToClient {
                 server_message: Some(ServerMessage::AuthSuccess(success)),
                 tick,
                 ..
-            }) => Ok(AuthSuccess {
+            })) => Ok(AuthSuccess {
                 protocol_version: success.effective_protocol_version,
                 tick,
             }),
-            Some(x) => {
+            Some(Ok(x)) => {
                 bail!("Server sent an unexpected message instead of confirming auth success: {x:?}")
             }
+            Some(Err(e)) => bail!("Server sent an error instead of finishing login: {e:?}"),
             None => bail!("Server disconnected before finishing login"),
         }
     }

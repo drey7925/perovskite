@@ -25,6 +25,7 @@ use perovskite_core::{
 };
 use rand::rngs::OsRng;
 use tokio::sync::mpsc;
+use tokio_stream::StreamExt;
 use tonic::Status;
 
 use crate::{
@@ -52,22 +53,22 @@ pub(crate) struct AuthOutcome {
     pub max_protocol_version: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthMode {
+    /// All clients must provide OPAQUE authentication data.
+    RequireOpaque,
+    /// Clients can provide OPAQUE authentication data or leave it empty to skip authentication.
+    /// This should only be specified for in-process singleplayer and for local testing.
+    InsecureAllowUnauthenticated,
+}
+
 pub struct AuthService {
     db: Arc<dyn GameDatabase>,
     server_setup: opaque4::ServerSetup<PerovskiteOpaqueAuth>,
     legacy_server_setup: opaque2::ServerSetup<LegacyPerovskiteOpaqueAuth>,
-    insecure_no_auth: bool,
 }
 impl AuthService {
-    pub(crate) fn create(
-        db: Arc<dyn GameDatabase>,
-        insecure_no_auth: bool,
-    ) -> anyhow::Result<AuthService> {
-        if insecure_no_auth {
-            tracing::warn!(
-                "Server started with --insecure-no-auth; clients with empty opaque_request skip authentication!"
-            );
-        }
+    pub(crate) fn create(db: Arc<dyn GameDatabase>) -> anyhow::Result<AuthService> {
         const DB_KEY: &[u8] = b"auth_opaque4_serversetup";
         let db_key = &KeySpace::Metadata.make_key(DB_KEY);
         let server_setup = match db.get(db_key)? {
@@ -98,7 +99,6 @@ impl AuthService {
             db: db.clone(),
             server_setup,
             legacy_server_setup,
-            insecure_no_auth,
         })
     }
 
@@ -222,11 +222,15 @@ impl AuthService {
 
     pub(crate) async fn do_auth_flow(
         &self,
-        inbound: &mut tonic::Streaming<StreamToServer>,
+        inbound: &mut (impl tonic::codegen::tokio_stream::Stream<Item = tonic::Result<StreamToServer>>
+                  + Send
+                  + Unpin
+                  + 'static),
         outbound: &mpsc::Sender<tonic::Result<StreamToClient>>,
+        auth_mode: AuthMode,
     ) -> tonic::Result<AuthOutcome> {
-        match inbound.message().await {
-            Ok(Some(StreamToServer {
+        match inbound.next().await {
+            Some(Ok(StreamToServer {
                 client_message: Some(ClientMessage::StartAuthentication(req)),
                 ..
             })) => {
@@ -244,7 +248,9 @@ impl AuthService {
                 }
 
                 let username = validate_username(&req.username)?;
-                if self.insecure_no_auth && req.opaque_request.is_empty() {
+                if auth_mode == AuthMode::InsecureAllowUnauthenticated
+                    && req.opaque_request.is_empty()
+                {
                     tracing::warn!(
                         "Skipping authentication for {} (--insecure-no-auth)",
                         username
@@ -273,13 +279,13 @@ impl AuthService {
                     })
                 }
             }
-            Ok(Some(_)) => Err(tonic::Status::unauthenticated(
+            Some(Ok(_)) => Err(tonic::Status::unauthenticated(
                 "Client's first message wasn't StartAuthentication",
             )),
-            Ok(None) => Err(tonic::Status::unauthenticated(
+            None => Err(tonic::Status::unauthenticated(
                 "Client disconnected before authenticating",
             )),
-            Err(e) => Err(e),
+            Some(Err(e)) => Err(e),
         }
     }
 
@@ -287,7 +293,10 @@ impl AuthService {
         &self,
         opaque_request: &[u8],
         username: &str,
-        inbound: &mut tonic::Streaming<StreamToServer>,
+        inbound: &mut (impl tonic::codegen::tokio_stream::Stream<Item = tonic::Result<StreamToServer>>
+                  + Send
+                  + Unpin
+                  + 'static),
         outbound: &mpsc::Sender<Result<StreamToClient, tonic::Status>>,
     ) -> tonic::Result<()> {
         tracing::info!("Starting registration for {}", username);
@@ -320,20 +329,18 @@ impl AuthService {
             .await
             .map_err(|_| tonic::Status::unavailable("Error sending error to client"))?;
 
-        let response = inbound.message().await.map_err(|_| {
-            tonic::Status::unavailable("Error reading registration response from client")
-        })?;
-        match response {
-            Some(StreamToServer {
+        match inbound.next().await {
+            Some(Ok(StreamToServer {
                 client_message: Some(ClientMessage::ClientRegistrationUpload(data)),
                 ..
-            }) => {
+            })) => {
                 self.finish_registration(username, &data)?;
                 Ok(())
             }
-            Some(_) => Err(tonic::Status::unauthenticated(
-                "Client did not send a registration response",
+            Some(Ok(_)) => Err(tonic::Status::unauthenticated(
+                "Client sent something other than a registration response",
             )),
+            Some(Err(e)) => Err(e),
             None => Err(tonic::Status::unauthenticated(
                 "Client disconnected before finishing registration",
             )),
@@ -344,7 +351,10 @@ impl AuthService {
         &self,
         opaque_request: &[u8],
         username: &str,
-        inbound: &mut tonic::Streaming<StreamToServer>,
+        inbound: &mut (impl tonic::codegen::tokio_stream::Stream<Item = tonic::Result<StreamToServer>>
+                  + Send
+                  + Unpin
+                  + 'static),
         outbound: &mpsc::Sender<Result<StreamToClient, tonic::Status>>,
     ) -> tonic::Result<()> {
         tracing::info!("Starting login for {}", username);
@@ -368,27 +378,29 @@ impl AuthService {
                 }))
                 .await
                 .map_err(|_| tonic::Status::unavailable("Error sending error to client"))?;
-            let new_request = inbound.message().await.map_err(|_| {
-                tonic::Status::unavailable("Error reading login response from client")
-            })?;
-            let Some(StreamToServer {
-                client_message: Some(ClientMessage::LegacyOpaque2InitialRequest(data)),
-                ..
-            }) = new_request
-            else {
-                return Err(tonic::Status::unauthenticated(
-                    "Client did not send a login credential",
-                ));
+            return match inbound.next().await {
+                Some(Ok(StreamToServer {
+                    client_message: Some(ClientMessage::LegacyOpaque2InitialRequest(data)),
+                    ..
+                })) => {
+                    legacy_opaque2::do_login_flow(
+                        self,
+                        username,
+                        &legacy_pw_file,
+                        &data,
+                        inbound,
+                        outbound,
+                    )
+                    .await
+                }
+                Some(Ok(_)) => Err(tonic::Status::unauthenticated(
+                    "Client sent something other than a legacy opaque2 initial request",
+                )),
+                Some(Err(e)) => Err(e),
+                None => Err(tonic::Status::unauthenticated(
+                    "Client disconnected before sending legacy opaque2 initial login request",
+                )),
             };
-            return legacy_opaque2::do_login_flow(
-                self,
-                username,
-                &legacy_pw_file,
-                &data,
-                inbound,
-                outbound,
-            )
-            .await;
         }
 
         let login_state = self.start_login(username, opaque_request)?;
@@ -405,21 +417,18 @@ impl AuthService {
             .await
             .map_err(|_| tonic::Status::unavailable("Error sending error to client"))?;
 
-        let response = inbound
-            .message()
-            .await
-            .map_err(|_| tonic::Status::unavailable("Error reading login response from client"))?;
-        match response {
-            Some(StreamToServer {
+        match inbound.next().await {
+            Some(Ok(StreamToServer {
                 client_message: Some(ClientMessage::ClientLoginCredential(data)),
                 ..
-            }) => {
+            })) => {
                 self.finish_login(login_state, &data)?;
                 Ok(())
             }
-            Some(_) => Err(tonic::Status::unauthenticated(
-                "Client did not send a login credential",
+            Some(Ok(_)) => Err(tonic::Status::unauthenticated(
+                "Client sent something other than a login credential",
             )),
+            Some(Err(e)) => Err(e),
             None => Err(tonic::Status::unauthenticated(
                 "Client disconnected before finishing login",
             )),
@@ -473,13 +482,17 @@ mod legacy_opaque2 {
     };
     use rand::rngs::OsRng;
     use tokio::sync::mpsc;
+    use tokio_stream::StreamExt;
 
     pub(super) async fn do_login_flow(
         service: &super::AuthService,
         username: &str,
         legacy_pw_file: &[u8],
         opaque_request: &[u8],
-        inbound: &mut tonic::Streaming<StreamToServer>,
+        inbound: &mut (impl tonic::codegen::tokio_stream::Stream<Item = tonic::Result<StreamToServer>>
+                  + Send
+                  + Unpin
+                  + 'static),
         outbound: &mpsc::Sender<Result<StreamToClient, tonic::Status>>,
     ) -> tonic::Result<()> {
         tracing::info!("Starting legacy opaque2 login for {}", username);
@@ -497,23 +510,20 @@ mod legacy_opaque2 {
             .await
             .map_err(|_| tonic::Status::unavailable("Error sending error to client"))?;
 
-        let response = inbound
-            .message()
-            .await
-            .map_err(|_| tonic::Status::unavailable("Error reading login response from client"))?;
-        match response {
-            Some(StreamToServer {
+        match inbound.next().await {
+            Some(Ok(StreamToServer {
                 client_message: Some(ClientMessage::ClientLoginCredential(data)),
                 ..
-            }) => {
+            })) => {
                 finish_login(login_state, &data)?;
                 Ok(())
             }
-            Some(_) => Err(tonic::Status::unauthenticated(
-                "Client did not send a login credential",
+            Some(Ok(_)) => Err(tonic::Status::unauthenticated(
+                "Client sent something other than a login credential",
             )),
+            Some(Err(e)) => Err(e),
             None => Err(tonic::Status::unauthenticated(
-                "Client disconnected before finishing registration",
+                "Client disconnected before finishing login",
             )),
         }
     }

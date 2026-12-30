@@ -47,7 +47,6 @@ use perovskite_core::protocol::map::StoredChunk;
 use tokio::sync::mpsc;
 use tokio::task::spawn_blocking;
 use tokio_util::sync::CancellationToken;
-use tonic::Streaming;
 use tracy_client::{plot, span};
 
 struct SharedState {
@@ -98,15 +97,20 @@ impl SharedState {
     }
 }
 
-pub(crate) async fn make_contexts(
+pub(crate) async fn make_contexts<
+    S: tonic::codegen::tokio_stream::Stream<Item = tonic::Result<StreamToClient>>
+        + Unpin
+        + Send
+        + Sync,
+>(
     client_state: Arc<ClientState>,
     tx_send: mpsc::Sender<StreamToServer>,
-    stream: Streaming<StreamToClient>,
+    stream: S,
     action_receiver: mpsc::Receiver<GameAction>,
     // Not yet used, only one protocol version is supported
     protocol_version: u32,
     initial_state_notification: Arc<tokio::sync::Notify>,
-) -> Result<(InboundContext, OutboundContext)> {
+) -> Result<(InboundContext<S>, OutboundContext)> {
     let cancellation = client_state.shutdown.clone();
 
     let mut mesh_workers = vec![];
@@ -484,8 +488,17 @@ impl OutboundContext {
     }
 }
 
-pub(crate) struct InboundContext {
-    inbound_rx: Streaming<StreamToClient>,
+/// State used to handle incoming traffic.
+///
+/// Type parameters:
+///  * S: The incoming stream for traffic from the server
+pub(crate) struct InboundContext<
+    S: tonic::codegen::tokio_stream::Stream<Item = tonic::Result<StreamToClient>>
+        + Unpin
+        + Send
+        + Sync,
+> {
+    inbound_rx: S,
     shared_state: Arc<SharedState>,
 
     mesh_worker_handles: futures::stream::FuturesUnordered<tokio::task::JoinHandle<Result<()>>>,
@@ -505,18 +518,24 @@ pub(crate) struct InboundContext {
 
     text_renderer_handle: tokio::task::JoinHandle<Result<()>>,
 }
-impl InboundContext {
+impl<
+        S: tonic::codegen::tokio_stream::Stream<Item = tonic::Result<StreamToClient>>
+            + Unpin
+            + Send
+            + Sync,
+    > InboundContext<S>
+{
     pub(crate) async fn run_inbound_loop(&mut self) -> Result<()> {
         while !self.shared_state.cancellation.is_cancelled() {
             tokio::select! {
-                message = self.inbound_rx.message() => {
+                message = self.inbound_rx.next() => {
                     match message {
-                        Err(e) => {
+                        Some(Err(e)) => {
                             log::warn!("Server sent an error: {:?}", e);
                             *self.shared_state.client_state.pending_error.lock() = Some(anyhow::Error::from(e.clone()));
                             return Err(e.into());
                         },
-                        Ok(None) => {
+                        None => {
                             log::info!("Server disconnected");
                             let mut pending_error = self.shared_state.client_state.pending_error.lock();
                             if pending_error.is_none() {
@@ -525,7 +544,7 @@ impl InboundContext {
 
                             self.shared_state.cancellation.cancel();
                         }
-                        Ok(Some(mut message)) => {
+                        Some(Ok(mut message)) => {
                             self.shared_state.inbound_worker_busy.store(true, Ordering::Relaxed);
                             match self.handle_message(&mut message).await {
                                 Ok(_) => {},

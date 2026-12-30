@@ -93,6 +93,7 @@ fn main() {
         )
         .init();
 
+    let _tracy_client = tracy_client::Client::start();
     let mut game = GameBuilder::from_cmdline().unwrap();
     perovskite_game_api::configure_default_game(&mut game).unwrap();
     game.run_game_server().unwrap();

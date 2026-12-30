@@ -150,6 +150,10 @@ pub struct NonExhaustive(pub(crate) ());
 #[cfg(any(test, feature = "test-support", doctest))]
 pub mod test_support;
 
+pub mod server_exports {
+    pub use perovskite_server::network_server::AuthMode;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

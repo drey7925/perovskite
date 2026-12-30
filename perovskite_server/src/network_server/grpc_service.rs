@@ -15,6 +15,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use anyhow::ensure;
+use futures::StreamExt;
 use perovskite_core::protocol::game_rpc::perovskite_game_server::PerovskiteGame;
 use perovskite_core::protocol::game_rpc::stream_to_client::ServerMessage;
 use perovskite_core::protocol::game_rpc::stream_to_server::ClientMessage;
@@ -24,6 +25,7 @@ use perovskite_core::protocol::game_rpc::{
 use std::{pin::Pin, sync::Arc};
 
 use crate::game_state::GameState;
+use crate::network_server::auth::AuthMode;
 use log::{error, info, warn};
 use tokio::sync::mpsc;
 use tokio_stream::{wrappers::ReceiverStream, Stream};
@@ -46,13 +48,38 @@ fn get_metadata(req_metadata: &MetadataMap, key: &str) -> Result<String, Status>
     }
 }
 
+#[derive(Clone)]
 pub struct PerovskiteGameServerImpl {
     game_state: Arc<GameState>,
+    auth_mode: AuthMode,
 }
 
 impl PerovskiteGameServerImpl {
-    pub fn new(game_state: Arc<GameState>) -> Self {
-        Self { game_state }
+    pub fn new(game_state: Arc<GameState>, auth_mode: AuthMode) -> Self {
+        Self {
+            game_state,
+            auth_mode,
+        }
+    }
+
+    async fn game_stream_impl(
+        &self,
+        req: Request<impl Stream<Item = tonic::Result<StreamToServer>> + Send + Unpin + 'static>,
+    ) -> Result<impl Stream<Item = Result<StreamToClient, Status>> + Send + Unpin + 'static> {
+        info!("Stream established from {:?}", req.remote_addr());
+        let (outbound_tx, outbound_rx) = mpsc::channel(4);
+        let game_state = self.game_state.clone();
+        let auth_mode = self.auth_mode;
+        crate::spawn_async("game_stream", async move {
+            match run_game_stream_session(game_state, req.into_inner(), outbound_tx, auth_mode)
+                .await
+            {
+                Ok(()) => (),
+                Err(e) => tracing::error!("Error running game stream: {:?}", e),
+            }
+        })
+        .map_err(|e| Status::internal(e.to_string()))?;
+        Ok(ReceiverStream::new(outbound_rx))
     }
 }
 
@@ -64,18 +91,8 @@ impl PerovskiteGame for PerovskiteGameServerImpl {
         &self,
         req: Request<Streaming<StreamToServer>>,
     ) -> Result<Response<Self::GameStreamStream>> {
-        info!("Stream established from {:?}", req.remote_addr());
-        let (outbound_tx, outbound_rx) = mpsc::channel(4);
-        let game_state = self.game_state.clone();
-        crate::spawn_async("game_stream", async move {
-            match game_stream_impl(game_state, req.into_inner(), outbound_tx).await {
-                Ok(()) => (),
-                Err(e) => tracing::error!("Error running game stream: {:?}", e),
-            }
-        })
-        .map_err(|e| Status::internal(e.to_string()))?;
-
-        Ok(Response::new(Box::pin(ReceiverStream::new(outbound_rx))))
+        let stream = self.game_stream_impl(req).await?;
+        Ok(Response::new(Box::pin(stream)))
     }
 
     async fn get_block_defs(
@@ -179,6 +196,85 @@ impl PerovskiteGame for PerovskiteGameServerImpl {
     }
 }
 
+mod in_process {
+    use crate::network_server::grpc_service::PerovskiteGameServerImpl;
+    use futures::{StreamExt, TryFutureExt};
+    use perovskite_core::protocol::game_rpc::perovskite_game_server::PerovskiteGame;
+    use perovskite_core::protocol_stubs::PerovskiteGrpcStub;
+    use perovskite_core::{protocol::game_rpc::*, protocol_stubs::ResponseOr};
+    use std::future::Future;
+    use tonic::{IntoRequest, Request};
+
+    impl PerovskiteGrpcStub for PerovskiteGameServerImpl {
+        fn game_stream<'a>(
+            &'a mut self,
+            request: impl tonic::codegen::tokio_stream::Stream<Item = StreamToServer>
+                + Send
+                + Unpin
+                + 'static,
+        ) -> impl Future<
+            // return a future
+            Output = anyhow::Result<
+                // that will eventually yield a result
+                // whose Ok (successful establishment) would be a stream that then yields messages or errors
+                impl tonic::codegen::tokio_stream::Stream<Item = tonic::Result<StreamToClient>>
+                    + Unpin
+                    // and itself does not need to be pinned to be polled
+                    + Send // and can be sent between threads
+                    + Sync // and can have references shared between threads
+                    + 'static, // and can remain live as long as the caller needs
+            >,
+        > + Send // where the future can go onto a work-stealing executor
+               // while the future itself must be driven to completion during `self`'s lifetime.
+               + 'a {
+            self.game_stream_impl(request.map(|x| Ok(x)).into_request())
+                .map_err(|x| x.into())
+        }
+
+        fn get_block_defs<'a>(
+            &'a mut self,
+            request: Request<GetBlockDefsRequest>,
+        ) -> impl Future<Output = ResponseOr<GetBlockDefsResponse>> + Send + 'a {
+            // PerovskiteGameServerImpl::get_block_defs(self, request)
+            (&*self).get_block_defs(request)
+        }
+
+        fn get_item_defs(
+            &mut self,
+            request: Request<GetItemDefsRequest>,
+        ) -> impl Future<Output = ResponseOr<GetItemDefsResponse>> {
+            (&*self).get_item_defs(request)
+        }
+
+        fn list_media(
+            &mut self,
+            request: Request<ListMediaRequest>,
+        ) -> impl Future<Output = ResponseOr<ListMediaResponse>> {
+            (&*self).list_media(request)
+        }
+
+        fn get_media<'a>(
+            &'a mut self,
+            request: Request<GetMediaRequest>,
+        ) -> impl Future<Output = ResponseOr<GetMediaResponse>> + Send + 'a {
+            (&*self).get_media(request)
+        }
+
+        fn get_entity_defs(
+            &mut self,
+            request: Request<GetEntityDefsRequest>,
+        ) -> impl Future<Output = ResponseOr<GetEntityDefsResponse>> {
+            (&*self).get_entity_defs(request)
+        }
+
+        fn get_audio_defs(
+            &mut self,
+            request: Request<GetAudioDefsRequest>,
+        ) -> impl Future<Output = ResponseOr<GetAudioDefsResponse>> {
+            (&*self).get_audio_defs(request)
+        }
+    }
+}
 pub(crate) const SERVER_MIN_PROTOCOL_VERSION: u32 = 11;
 pub(crate) const SERVER_MAX_PROTOCOL_VERSION: u32 = 11;
 
@@ -196,14 +292,18 @@ fn apply_pagination<T>(items: &[T], token: u64) -> (&[T], u64) {
     (&items[start..end], next_token)
 }
 
-async fn game_stream_impl(
+async fn run_game_stream_session(
     game_state: Arc<GameState>,
-    mut inbound_rx: Streaming<StreamToServer>,
+    mut inbound_rx: impl tonic::codegen::tokio_stream::Stream<Item = tonic::Result<StreamToServer>>
+        + Send
+        + Unpin
+        + 'static,
     outbound_tx: mpsc::Sender<Result<StreamToClient>>,
+    auth_mode: AuthMode,
 ) -> anyhow::Result<()> {
     let auth_outcome = match game_state
         .auth()
-        .do_auth_flow(&mut inbound_rx, &outbound_tx)
+        .do_auth_flow(&mut inbound_rx, &outbound_tx, auth_mode)
         .await
     {
         Ok(outcome) => {
@@ -258,18 +358,18 @@ async fn game_stream_impl(
     };
 
     // Wait for the initial ready message from the client
-    match inbound_rx.message().await? {
-        Some(StreamToServer {
+    match inbound_rx.next().await {
+        Some(Ok(StreamToServer {
             client_message: Some(ClientMessage::ClientInitialReady(_)),
             ..
-        }) => {
+        })) => {
             // all OK
             info!(
                 "Client for {} reports ready; starting up client's context on server",
                 auth_outcome.username
             );
         }
-        Some(_) => {
+        Some(Ok(_)) => {
             let err_response = Err(Status::invalid_argument(
                 "Client did not send a ClientInitialReady as its first message after authenticating.",
             ));
@@ -277,6 +377,7 @@ async fn game_stream_impl(
                 anyhow::Error::msg("Failed to send ClientInitialReady-expected error")
             });
         }
+        Some(Err(e)) => return Err(e.into()),
         None => {
             let err_response = Err(Status::unavailable(
                 "Client did not send a ClientInitialReady and disconnected instead.",

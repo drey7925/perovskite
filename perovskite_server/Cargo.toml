@@ -46,7 +46,7 @@ tonic = { version = "0.14.2", features = [
 ] }
 tonic-reflection = "0.14.2"
 tracing = "0.1.41"
-tracy-client = { version = "0.18.2", default-features = false, features = [
+tracy-client = { version = "0.19.1", default-features = false, features = [
     "system-tracing",
     "context-switch-tracing",
     "sampling",

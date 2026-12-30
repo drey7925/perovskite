@@ -54,7 +54,6 @@ where
 /// Internal token to statically prove that we're inside a tokio blocking region.
 ///
 /// This is meant as a best-effort tool to avoid bugs, not as a hard safety feature.
-/// The token is trivially launderable by copying it, so don't rely on it for security.
 #[derive(Debug)]
 struct BlockingRegionToken;
 

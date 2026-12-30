@@ -19,6 +19,8 @@ use enumflags2::{BitFlag, BitFlags};
 use perovskite_core::block_id::BlockId;
 use perovskite_core::constants::{CHUNK_SIZE, CHUNK_SIZE_U8, CHUNK_VOLUME};
 use perovskite_core::coordinates::PackedChunkIndex;
+#[cfg(feature = "singleplayer-shared-buffers")]
+use perovskite_core::util::SharedPaddedChunkBuffer;
 use perovskite_core::vertical_occlusion::{ChunkColumn, LightScratchpad, OcclusionField};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::{Deref, DerefMut};
@@ -236,11 +238,13 @@ impl AsDbKey for ChunkCoordinate {
 
 #[derive(PartialEq, Eq)]
 pub(crate) enum ChunkUsage {
-    // Chunk is for the client. Extended data is not present (or client-specific ext data will be present
-    // if that is implemented)
+    /// Chunk is for the client. Extended data is not present (or client-specific ext data will be present
+    /// if that is implemented)
     Client,
-    // Chunk is for the server and its database. Extended data is present.
+    /// Chunk is for the server and its database. Extended data is present.
     Server,
+    /// Chunk is for an in-memory singleplayer client.
+    SingleplayerClient,
 }
 
 type OffsetIndex = PackedChunkIndex;
@@ -303,7 +307,7 @@ impl MapChunk {
                     }
                 }
             }
-            ChunkUsage::Client => {
+            ChunkUsage::Client | ChunkUsage::SingleplayerClient => {
                 for (index, ext_data) in self.extended_data.iter() {
                     let offset = ChunkOffset::from_packed_index(*index);
                     let block_coord = self.coord.with_offset(offset);
@@ -319,14 +323,19 @@ impl MapChunk {
             }
         }
 
-        let proto = mapchunk_proto::StoredChunk {
-            chunk_data: Some(mapchunk_proto::stored_chunk::ChunkData::V1(
+        let chunk_data = match usage {
+            ChunkUsage::SingleplayerClient => None,
+            _ => Some(mapchunk_proto::stored_chunk::ChunkData::V1(
                 mapchunk_proto::ChunkV1 {
                     block_ids: self.proto_block_ids(),
                     extended_data,
                     client_extended_data,
                 },
             )),
+        };
+
+        let proto = mapchunk_proto::StoredChunk {
+            chunk_data,
             startup_counter: game_state.startup_counter,
         };
 
@@ -2715,6 +2724,26 @@ impl<S: SyncBackend, L: SyncBackend> ServerGameMap<S, L> {
         } else {
             Ok(None)
         }
+    }
+
+    /// Returns a clone of the block ids for a chunk, waiting for the chunk to be loaded.
+    /// Only available on singleplayer; only useful on singleplayer. Behavior is undefined if
+    /// any writes to the non-edge blocks are done through the returned atomic buffer (no memory
+    /// safety violation will occur, but the changes may not be applied, may be applied inconsistently, etc)
+    ///
+    /// For sure, writeback and change notification will not reliably trigger for writes through this buffer;
+    /// the downstream effects of misusing it for writes are not specified and could change with versions,
+    /// timing, luck, etc.
+    ///
+    /// The client is free to write to the edge blocks; the server doesn't care about them; they're essentially
+    /// the client's private scratchpad.
+    #[cfg(feature = "singleplayer-shared-buffers")]
+    pub fn singleplayer_buffer(&self, coord: ChunkCoordinate) -> Result<SharedPaddedChunkBuffer> {
+        crate::block_in_place(|tok| {
+            let chunk = self.get_chunk(coord, WritebackPermitStrategy::ReadOnlyAccess, tok)?;
+            let inner = chunk.wait_and_get_for_read(tok)?;
+            Ok(inner.block_ids.clone())
+        })
     }
 
     fn eval_rotation_forward(dx: i32, dz: i32, rotation: u8) -> (i32, i32) {

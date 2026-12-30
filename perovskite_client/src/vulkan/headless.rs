@@ -33,12 +33,13 @@ use tokio_util::sync::CancellationToken;
 use vulkano::sync::GpuFuture;
 use winit::dpi::PhysicalSize;
 
-use super::game_renderer::{connect_impl_with_options, make_active_game, FrameCommandBuffers};
+use super::game_renderer::{make_active_game, FrameCommandBuffers};
 use super::VulkanWindow;
 use crate::client_state::chunk::minimap::{Minimap, MinimapScratchpad};
 use crate::client_state::settings::{GameSettings, Supersampling};
 use crate::loading_diagram::LoadingProgress;
 use crate::main_menu::InputCapture;
+use crate::net_client::{connect_with_progress, AuthData, ConnectionTarget};
 
 /// Which menu screen to render in headless menu-preview mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -387,16 +388,29 @@ pub fn render_headless(request: HeadlessRenderRequest) -> Result<()> {
     let cancellation = CancellationToken::new();
     let (progress_tx, mut progress_rx) =
         watch::channel(LoadingProgress::new(request.server.clone()));
-    let connection = rt.spawn(connect_impl_with_options(
+
+    let auth = if request.insecure_no_auth {
+        AuthData::InsecureNoAuth {
+            user: request.username.clone(),
+        }
+    } else {
+        AuthData::OpaqueLogin {
+            user: request.username.clone(),
+            pass: request.password.clone(),
+        }
+    };
+
+    let target = ConnectionTarget::Grpc {
+        host: request.server.clone(),
+    };
+
+    let connection = rt.spawn(connect_with_progress(
         vk_wnd.clone_context(),
         settings.clone(),
-        request.server.clone(),
-        request.username.clone(),
-        request.password.clone(),
-        request.register,
+        target,
+        auth,
         progress_tx,
         cancellation.clone(),
-        request.insecure_no_auth,
     ));
     rt.spawn(async move {
         while progress_rx.changed().await.is_ok() {

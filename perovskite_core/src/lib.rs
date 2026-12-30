@@ -69,6 +69,8 @@ pub mod render_selector;
 pub mod time;
 pub mod vertical_occlusion;
 
+pub mod protocol_stubs;
+
 mod block_impl;
 pub mod far_sheet;
 pub mod sync;

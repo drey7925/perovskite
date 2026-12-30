@@ -32,13 +32,14 @@ use super::{
         egui_adapter::EguiAdapter,
         entity_geometry, far_mesh, flat_texture, post_process,
     },
-    FramebufferAndLoadOpId, FramebufferHolder, ImageId, LoadOp, VulkanContext, VulkanWindow,
+    FramebufferAndLoadOpId, FramebufferHolder, ImageId, LoadOp, VulkanWindow,
     CLEARING_RASTER_FRAMEBUFFER,
 };
 use crate::client_state::input::Keybind;
 use crate::client_state::tool_controller::ToolState;
 use crate::loading_diagram::LoadingProgress;
 use crate::main_menu::InputCapture;
+use crate::net_client::{connect_with_progress, ConnectionRequest};
 use crate::vulkan::raytrace_buffer::{RaytraceBuffer, RenderThreadAction, RtFrameData};
 use crate::vulkan::shaders::flat_texture::FlatPipelineConfig;
 use crate::vulkan::shaders::raytracer::RaytracingBindings;
@@ -49,7 +50,6 @@ use crate::vulkan::{text_renderer, CLEAR_RASTER_DEPTH_ONLY};
 use crate::{
     client_state::{settings::GameSettings, ClientState, FrameState},
     main_menu::MainMenu,
-    net_client,
 };
 use parking_lot::Mutex;
 use tokio::sync::{oneshot, watch};
@@ -1371,19 +1371,17 @@ impl GameRenderer {
         self.previous_fence_i = image_i as usize;
     }
 
-    fn start_connection(&self, connection: ConnectionSettings) {
+    fn start_connection(&self, connection: ConnectionRequest) {
         let game_settings = self.settings.clone();
 
         {
             let ctx = self.vk_wnd.clone_context();
             self.rt.spawn(async move {
-                let active_game = connect_impl(
+                let active_game = connect_with_progress(
                     ctx,
                     game_settings,
-                    connection.host,
-                    connection.user,
-                    connection.pass,
-                    connection.register,
+                    connection.target,
+                    connection.auth_data,
                     connection.progress,
                     connection.cancellation,
                 )
@@ -1403,76 +1401,6 @@ impl Drop for ActiveGame {
     fn drop(&mut self) {
         log::warn!("Dropping ActiveGame");
         self.client_state.shutdown.cancel()
-    }
-}
-
-pub(crate) struct ConnectionSettings {
-    pub(crate) host: String,
-    pub(crate) user: String,
-    pub(crate) pass: String,
-    pub(crate) register: bool,
-
-    pub(crate) progress: watch::Sender<LoadingProgress>,
-    pub(crate) result: oneshot::Sender<Result<Option<Arc<ClientState>>>>,
-    pub(crate) cancellation: CancellationToken,
-}
-
-pub(crate) async fn connect_impl(
-    ctx: Arc<VulkanContext>,
-    settings: Arc<ArcSwap<GameSettings>>,
-    server_addr: String,
-    username: String,
-    password: String,
-    register: bool,
-    progress: watch::Sender<LoadingProgress>,
-    cancel: CancellationToken,
-) -> Result<Option<Arc<ClientState>>> {
-    connect_impl_with_options(
-        ctx,
-        settings,
-        server_addr,
-        username,
-        password,
-        register,
-        progress,
-        cancel,
-        false,
-    )
-    .await
-}
-
-pub(crate) async fn connect_impl_with_options(
-    ctx: Arc<VulkanContext>,
-    settings: Arc<ArcSwap<GameSettings>>,
-    server_addr: String,
-    username: String,
-    password: String,
-    register: bool,
-    mut progress: watch::Sender<LoadingProgress>,
-    cancel: CancellationToken,
-    insecure_no_auth: bool,
-) -> Result<Option<Arc<ClientState>>> {
-    let addr_for_status = server_addr.clone();
-    progress.send_modify(|p| {
-        p.server_addr = addr_for_status.clone();
-        p.set_status(format!("Connecting to {}", addr_for_status));
-    });
-    let connect_outcome = cancel
-        .run_until_cancelled(net_client::connect_game(
-            server_addr,
-            username,
-            password,
-            register,
-            settings,
-            ctx,
-            &mut progress,
-            cancel.clone(),
-            insecure_no_auth,
-        ))
-        .await;
-    match connect_outcome {
-        None => Ok(None),
-        Some(maybe_state) => Ok(Some(maybe_state?)),
     }
 }
 

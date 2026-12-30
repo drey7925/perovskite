@@ -239,14 +239,14 @@ async fn build_texture_atlas(
     for (name, texture) in simple_textures {
         pack_tex(
             &mut texture_packer,
-            &("simple:".to_string() + &name),
+            &format!("simple:{}", &name),
             DynamicImage::ImageRgba8(texture),
         )?;
     }
     for (name, texture) in rendered_block_textures.drain() {
         pack_tex(
             &mut texture_packer,
-            &("rendered_block:".to_string() + &name),
+            &format!("rendered_block:{}", name),
             texture,
         )?;
     }
@@ -267,7 +267,7 @@ async fn build_texture_atlas(
                 texture_coords.insert(
                     item.short_name.clone(),
                     texture_packer
-                        .get_frame(&("simple:".to_string() + &inv_tex))
+                        .get_frame(&format!("simple:{}", &inv_tex))
                         .map(|x| x.frame)
                         .unwrap_or(fallback_rect),
                 );
@@ -276,7 +276,7 @@ async fn build_texture_atlas(
                 texture_coords.insert(
                     item.short_name.clone(),
                     texture_packer
-                        .get_frame(&("rendered_block:".to_string() + &block_name))
+                        .get_frame(&format!("rendered_block:{}", &block_name))
                         .map(|x| x.frame)
                         .unwrap_or(fallback_rect),
                 );

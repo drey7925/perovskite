@@ -44,6 +44,7 @@ pub use crate::database::GameDatabase;
 use crate::database::{InMemGameDatabase, KeySpace};
 use crate::game_state::blocks::BlockType;
 use crate::game_state::game_map::MapChunk;
+use crate::network_server::auth::AuthMode;
 use crate::{
     game_state::{
         blocks::BlockTypeManager,
@@ -129,6 +130,9 @@ pub struct ServerSettings {
     pub bind_address: SocketAddr,
     pub tls_config: LoadedTlsConfig,
     pub enable_debug_interface: bool,
+    /// The authentication mode to use for network connections.
+    /// In-process callers don't authenticate.
+    pub network_auth_mode: AuthMode,
 }
 
 pub struct Server {
@@ -157,12 +161,24 @@ impl Server {
 
     /// Starts the network server, and blocks until the game
     /// is shut down with Ctrl+C or start_shutdown is called on the game state.
+    ///
+    /// Note that if tracy is enabled, this starts a new tracy client.
     pub fn serve(&self) -> Result<()> {
-        let _tracy_client = tracy_client::Client::start();
-        self.runtime.block_on(self.serve_async())
+        self.runtime.block_on(self.serve_net_async())
     }
 
-    async fn serve_async(&self) -> Result<()> {
+    /// Creates a PerovskiteGameServer that can be used in-process, and which does not require authentication.
+    /// Use this when you are writing a single-player client.
+    pub fn make_unauthenticated_inprocess_service(
+        &self,
+    ) -> PerovskiteGameServer<PerovskiteGameServerImpl> {
+        PerovskiteGameServer::new(PerovskiteGameServerImpl::new(
+            self.game_state.clone(),
+            AuthMode::InsecureAllowUnauthenticated,
+        ))
+    }
+
+    pub async fn serve_net_async(&self) -> Result<()> {
         #[cfg(feature = "deadlock_detection")]
         {
             use parking_lot::deadlock;
@@ -191,8 +207,10 @@ impl Server {
             tracing::warn!("Using shared buffers for singleplayer. This will save memory _only_ when actually playing singleplayer, while making the server slower. If not playing singleplayer, this wastes memory, too.");
         }
 
-        let perovskite_service =
-            PerovskiteGameServer::new(PerovskiteGameServerImpl::new(self.game_state.clone()));
+        let perovskite_service = PerovskiteGameServer::new(PerovskiteGameServerImpl::new(
+            self.game_state.clone(),
+            self.settings.network_auth_mode,
+        ));
         let reflection_service = tonic_reflection::server::Builder::configure()
             .register_encoded_file_descriptor_set(perovskite_core::protocol::DESCRIPTOR_SET)
             .build_v1()?;
@@ -239,6 +257,15 @@ impl Server {
             .with_context(|| "Tonic server error")
     }
 
+    /// Creates an RPC implementation that can be used to drive RPC logic without running a server.
+    /// This must be run within some tokio runtime, e.g. a singleplayer client's.
+    pub fn make_stubs(&self, override_auth_mode: Option<AuthMode>) -> PerovskiteGameServerImpl {
+        PerovskiteGameServerImpl::new(
+            self.game_state.clone(),
+            override_auth_mode.unwrap_or(self.settings.network_auth_mode),
+        )
+    }
+
     /// Runs a task in the server's runtime.
     /// This happens on the current thread, as a blocking call. The server's main
     /// Tokio runtime will be entered, so async tasks can be spawned and awaited
@@ -254,6 +281,16 @@ impl Server {
             return Ok(());
         }
         self.runtime.block_on(self.game_state.shut_down())?;
+        self.shut_down = true;
+        Ok(())
+    }
+
+    pub async fn shut_down_async(mut self) -> Result<()> {
+        if self.shut_down {
+            tracing::warn!("Server already shut down");
+            return Ok(());
+        }
+        self.game_state.shut_down().await?;
         self.shut_down = true;
         Ok(())
     }
@@ -354,6 +391,10 @@ pub fn testonly_in_memory_with_db(db: Arc<dyn GameDatabase>) -> Result<Server> {
             bind_address,
             tls_config: LoadedTlsConfig::NoTls,
             enable_debug_interface: true,
+            // Test-only, in-memory. Currently not used for tests that actually
+            // need a client context, so we require authentication to avoid shenanigans
+            // if the socket is accessed.
+            network_auth_mode: AuthMode::RequireOpaque,
         },
     )
 }
@@ -654,6 +695,14 @@ impl ServerBuilder {
                 bind_address: addr,
                 tls_config,
                 enable_debug_interface: self.args.enable_debug_interface,
+                network_auth_mode: if self.args.insecure_no_auth {
+                    tracing::warn!(
+                        "Server started with --insecure-no-auth; network clients with empty opaque_request skip authentication!"
+                    );
+                    AuthMode::InsecureAllowUnauthenticated
+                } else {
+                    AuthMode::RequireOpaque
+                },
             },
         )
     }

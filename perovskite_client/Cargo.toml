@@ -14,6 +14,7 @@ anyhow = { version = "1", features = ["backtrace"] }
 cgmath = "0.18.0"
 clap = { version = "4.3.0", features = ["derive"] }
 perovskite_core = { path = "../perovskite_core", version = "0.3.2" }
+perovskite_game_api = { path = "../perovskite_game_api", version = "0.3.2", optional = true }
 egui = "0.31.1"
 egui_winit_vulkano = "0.28.0"
 egui_extras = { version = "0.31", features = ["gif"] }
@@ -51,7 +52,7 @@ tonic = { version = "0.14.2", features = [
     "tls-webpki-roots",
     "tls-native-roots",
 ] }
-tracy-client = { version = "0.18.0", default-features = false, features = [
+tracy-client = { version = "0.19.1", default-features = false, features = [
     "system-tracing",
     "context-switch-tracing",
     "sampling",
@@ -111,7 +112,7 @@ windows-sys = { version = ">=0.59", features = ["Win32_System_Threading"] }
 
 
 [features]
-default = ["ash"]
+default = ["ash", "singleplayer-builtin-game"]
 # Headless menu/loading-screen rendering via egui-wgpu, used by headless_render --menu
 headless-menu = ["dep:egui-wgpu", "dep:pollster", "dep:wgpu"]
 # Performance tracing
@@ -124,6 +125,11 @@ tracy_malloc = ["tracy"]
 # static-mvk-prebuilt to download it from the Internet rather than building w/ XCode
 static-mvk = ["ash-molten", "ash"]
 static-mvk-prebuilt = ["static-mvk", "ash-molten/pre-built"]
+
+singleplayer-builtin-game = [
+    "perovskite_game_api",
+    "perovskite_game_api/singleplayer-shared-buffers",
+]
 
 [dev-dependencies]
 criterion = { version = "0.7.0", features = ["html_reports"] }

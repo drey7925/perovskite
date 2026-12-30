@@ -65,6 +65,7 @@ use perovskite_core::chat::ChatMessage;
 use perovskite_core::constants::permissions;
 use perovskite_core::coordinates::{BlockCoordinate, ChunkCoordinate, PlayerPositionUpdate};
 use rand::Rng;
+use tokio_stream::StreamExt;
 
 use crate::game_state::audio_crossbar::{AudioCrossbarReceiver, AudioEvent, AudioInstruction};
 use either::Either;
@@ -80,10 +81,10 @@ use perovskite_core::protocol::entities as entities_proto;
 use perovskite_core::protocol::game_rpc::dig_tap_action::ActionTarget;
 use perovskite_core::protocol::game_rpc::interact_key_action::InteractionTarget;
 use perovskite_core::protocol::game_rpc::stream_to_client::ServerMessage;
-use perovskite_core::protocol::game_rpc::PlayerPosition;
 use perovskite_core::protocol::game_rpc::StreamToClient;
 use perovskite_core::protocol::game_rpc::{self as proto, FarGeometry};
 use perovskite_core::protocol::game_rpc::{MapDeltaUpdateBatch, ServerPerformanceMetrics};
+use perovskite_core::protocol::game_rpc::{PlayerPosition, StreamToServer};
 use perovskite_core::util::{LogInspect, TraceBuffer};
 use prost::Message;
 use rustc_hash::FxHashMap;
@@ -102,19 +103,30 @@ use crate::game_state::GameStreamInterceptors;
 
 static CLIENT_CONTEXT_ID_COUNTER: AtomicUsize = AtomicUsize::new(1);
 
-pub(crate) struct PlayerCoroutinePack {
+pub(crate) struct PlayerCoroutinePack<
+    S: tonic::codegen::tokio_stream::Stream<Item = tonic::Result<StreamToServer>>
+        + Send
+        + Unpin
+        + 'static,
+> {
     context: Arc<SharedContext>,
     chunk_senders: [MapChunkSender; 2],
     net_prioritizer: NetPrioritizer,
     block_event_sender: BlockEventSender,
     inventory_event_sender: InventoryEventSender,
-    inbound_worker: InboundWorker,
+    inbound_worker: InboundWorker<S>,
     misc_outbound_worker: MiscOutboundWorker,
     entity_sender: EntityEventSender,
     audio_sender: AudioSender,
     far_mesh_sender: FarMeshSender,
 }
-impl PlayerCoroutinePack {
+impl<
+        S: tonic::codegen::tokio_stream::Stream<Item = tonic::Result<StreamToServer>>
+            + Send
+            + Unpin
+            + 'static,
+    > PlayerCoroutinePack<S>
+{
     pub(crate) async fn run_all(self) -> Result<()> {
         let username = self.context.player_context.name().to_string();
         initialize_protocol_state(&self.context, &self.inbound_worker.outbound_tx).await?;
@@ -221,14 +233,19 @@ impl PlayerCoroutinePack {
     }
 }
 
-pub(crate) async fn make_client_contexts(
+pub(crate) async fn make_client_contexts<
+    S: tonic::codegen::tokio_stream::Stream<Item = tonic::Result<StreamToServer>>
+        + Send
+        + Unpin
+        + 'static,
+>(
     game_state: Arc<GameState>,
     player_context: PlayerContext,
     player_event_receiver: PlayerEventReceiver,
-    inbound_rx: tonic::Streaming<proto::StreamToServer>,
+    inbound_rx: S,
     outbound_tx: mpsc::Sender<tonic::Result<StreamToClient>>,
     effective_protocol_version: u32,
-) -> Result<PlayerCoroutinePack> {
+) -> Result<PlayerCoroutinePack<S>> {
     let id = CLIENT_CONTEXT_ID_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
     let initial_position = PlayerPositionUpdate {
@@ -1560,11 +1577,16 @@ impl InventoryEventSender {
     }
 }
 // State/structure backing a gRPC GameStream on the inbound side
-pub(crate) struct InboundWorker {
+pub(crate) struct InboundWorker<
+    S: tonic::codegen::tokio_stream::Stream<Item = tonic::Result<StreamToServer>>
+        + Send
+        + Unpin
+        + 'static,
+> {
     context: Arc<SharedContext>,
 
     // RPC stream is received via this channel
-    inbound_rx: tonic::Streaming<proto::StreamToServer>,
+    inbound_rx: S,
     // Some inbound loop operations don't actually require the outbound loop.
     // Note that there are some issues with race conditions here, especially around
     // handled_sequence messages getting sent befoe the outbound loop can send the actual
@@ -1577,7 +1599,13 @@ pub(crate) struct InboundWorker {
     testonly_farmesh_notify_tx: tokio::sync::watch::Sender<()>,
     interceptors: Option<Arc<dyn GameStreamInterceptors>>,
 }
-impl InboundWorker {
+impl<
+        S: tonic::codegen::tokio_stream::Stream<Item = tonic::Result<StreamToServer>>
+            + Send
+            + Unpin
+            + 'static,
+    > InboundWorker<S>
+{
     fn process_footstep(player: Arc<Player>, ctx: &SharedContext, coord: BlockCoordinate) {
         let ppu = player.last_position();
         let res = Self::map_handler_sync(
@@ -1649,19 +1677,19 @@ impl InboundWorker {
             // Currently we are good - the futures we persist and poll via &mut are task handles,
             // not raw futures that could try to acquire a lock and produce the jam
             tokio::select! {
-                message = self.inbound_rx.message() => {
+                message = self.inbound_rx.next() => {
                     match message {
-                        Err(e) => {
+                        Some(Err(e)) => {
                             error!("Client {}, Failure reading inbound message: {:?}", self.context.id, e);
                             self.context.cancel();
                             return Ok(());
                         },
-                        Ok(None) => {
+                        None => {
                             info!("Client {} disconnected", self.context.id);
                             self.context.cancel();
                             return Ok(());
                         }
-                        Ok(Some(message)) => {
+                        Some(Ok(message)) => {
                             if let Some(interceptors) = &self.interceptors {
                                 let player = self.context.player_context.player.clone();
                                 let game_state = self.context.game_state.clone();
@@ -2672,7 +2700,13 @@ impl InboundWorker {
         Ok(messages)
     }
 }
-impl Drop for InboundWorker {
+impl<
+        S: tonic::codegen::tokio_stream::Stream<Item = tonic::Result<StreamToServer>>
+            + Send
+            + Unpin
+            + 'static,
+    > Drop for InboundWorker<S>
+{
     fn drop(&mut self) {
         self.context.cancel();
     }

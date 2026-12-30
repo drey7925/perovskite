@@ -4,12 +4,13 @@ use std::{ops::Deref, sync::Arc};
 use crate::client_state::input::{BoundAction, Keybind, KeybindSettings};
 use crate::client_state::settings::Supersampling;
 use crate::loading_diagram::{draw_loading_screen, LoadingProgress};
+use crate::net_client::{AuthData, ConnectionRequest, ConnectionTarget};
 use crate::vulkan::shaders::egui_adapter::set_up_fonts;
 use crate::vulkan::VulkanContext;
 use crate::{
     client_state::settings::GameSettings,
     vulkan::{
-        game_renderer::{ConnectionSettings, ConnectionState, GameLifecycle},
+        game_renderer::{ConnectionState, GameLifecycle},
         VulkanWindow,
     },
 };
@@ -80,7 +81,7 @@ impl MainMenuState {
         game_state: &mut GameLifecycle,
         vk_ctx: Option<&VulkanWindow>,
         input_capture: &mut InputCapture,
-    ) -> Option<ConnectionSettings> {
+    ) -> Option<ConnectionRequest> {
         if let GameLifecycle::Connecting(state) = game_state {
             let cancel_clicked = draw_loading_screen(egui_ctx, &state.progress.borrow());
             if cancel_clicked {
@@ -163,11 +164,14 @@ impl MainMenuState {
                     if let Err(e) = self.settings.load().save_to_disk() {
                         log::error!("Failure saving settings: {}", e);
                     }
-                    let (state, settings) = make_connection(
-                        self.host_field.trim().to_string(),
-                        self.user_field.trim().to_string(),
-                        self.pass_field.trim().to_string(),
-                        false,
+                    let (state, settings) = make_connection_request(
+                        ConnectionTarget::Grpc {
+                            host: self.host_field.trim().to_string(),
+                        },
+                        AuthData::OpaqueLogin {
+                            user: self.user_field.trim().to_string(),
+                            pass: self.pass_field.trim().to_string(),
+                        },
                     );
                     self.pass_field.clear();
                     *game_state = GameLifecycle::Connecting(state);
@@ -185,6 +189,39 @@ impl MainMenuState {
                 if ui.add(settings_button).clicked() {
                     self.prospective_settings = (**self.settings.load()).clone();
                     self.show_settings_popup = true;
+                }
+
+                let testonly_singleplayer_button = egui::Button::new("Singleplayer [test, crashy]");
+                let connect_enabled = matches!(game_state, GameLifecycle::MainMenu);
+                let button_response = ui.add_enabled(connect_enabled, testonly_singleplayer_button);
+                if button_response.clicked()
+                    || (connect_enabled && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                {
+                    self.settings.rcu(|x| {
+                        let old = x.clone();
+                        let mut new = GameSettings {
+                            last_hostname: self.host_field.trim().to_string(),
+                            last_username: self.user_field.trim().to_string(),
+                            ..old.deref().clone()
+                        };
+                        new.push_hostname(self.host_field.trim().to_string());
+                        new
+                    });
+                    self.previous_servers = self.settings.load().previous_servers.clone();
+                    if let Err(e) = self.settings.load().save_to_disk() {
+                        log::error!("Failure saving settings: {}", e);
+                    }
+                    let (state, settings) = make_connection_request(
+                        ConnectionTarget::SingleplayerInProcess {
+                        // more fields to come...
+                        },
+                        AuthData::InsecureNoAuth {
+                            user: "singleplayer".to_string(),
+                        },
+                    );
+                    self.pass_field.clear();
+                    *game_state = GameLifecycle::Connecting(state);
+                    result = Some(settings);
                 }
             });
             ui.add_space(24.0);
@@ -332,11 +369,12 @@ impl MainMenuState {
                         if let Err(e) = self.settings.load().save_to_disk() {
                             log::error!("Failure saving settings: {}", e);
                         }
-                        let (state, settings) = make_connection(
-                            self.register_host_field.trim().to_string(),
-                            self.register_user_field.trim().to_string(),
-                            self.register_pass_field.trim().to_string(),
-                            true,
+                        let (state, settings) = make_connection_request(
+                            ConnectionTarget::Grpc { host: self.register_host_field.trim().to_string() },
+                            AuthData::OpaqueRegister {
+                                user: self.register_user_field.trim().to_string(),
+                                pass: self.register_pass_field.trim().to_string(),
+                            },
                         );
                         *game_state = GameLifecycle::Connecting(state);
                         result = Some(settings);
@@ -458,7 +496,7 @@ impl MainMenu {
         game_state: &mut GameLifecycle,
         builder: &mut crate::vulkan::CommandBufferBuilder<L>,
         input_capture: &mut InputCapture,
-    ) -> Option<ConnectionSettings> {
+    ) -> Option<ConnectionRequest> {
         self.egui_gui.begin_frame();
         let result = self.state.draw_ui(
             &self.egui_gui.egui_ctx,
@@ -482,13 +520,15 @@ fn password_has_special_chars(password: &str) -> bool {
     password.chars().any(|x| !x.is_ascii_graphic())
 }
 
-fn make_connection(
-    host: String,
-    user: String,
-    pass: String,
-    register: bool,
-) -> (ConnectionState, ConnectionSettings) {
-    let progress = watch::channel(LoadingProgress::new(host.clone()));
+fn make_connection_request(
+    target: ConnectionTarget,
+    auth_data: AuthData,
+) -> (ConnectionState, ConnectionRequest) {
+    let host = match &target {
+        ConnectionTarget::Grpc { host, .. } => host.clone(),
+        _ => "[singleplayer]".to_string(),
+    };
+    let progress = watch::channel(LoadingProgress::new(host));
     let result = oneshot::channel();
     let cancellation = CancellationToken::new();
 
@@ -498,16 +538,14 @@ fn make_connection(
         cancellation: cancellation.clone(),
         drop_guard: Some(cancellation.clone().drop_guard()),
     };
-    let settings = ConnectionSettings {
-        host,
-        user,
-        pass,
-        register,
+    let request = ConnectionRequest {
+        target,
+        auth_data,
         progress: progress.0,
         result: result.0,
         cancellation,
     };
-    (state, settings)
+    (state, request)
 }
 
 pub(crate) fn draw_settings_menu(

@@ -55,7 +55,7 @@ use type_map::concurrent::TypeMap;
 /// with the current game state and the sending player. This hook runs synchronously
 /// before any inventory or map locks are taken, making it suitable for logging or
 /// lightweight inspection. Blocking inside `handle_message` is acceptable for
-/// developer/test tooling.
+/// developer/test tooling, but not for normal server operation.
 pub trait GameStreamInterceptors: Send + Sync + 'static {
     fn handle_message(
         &self,
@@ -169,7 +169,7 @@ impl GameState {
             early_shutdown: CancellationToken::new(),
             mapgen_seed,
             game_behaviors,
-            auth: AuthService::create(db.clone(), args.insecure_no_auth).unwrap(),
+            auth: AuthService::create(db.clone()).unwrap(),
             time_state: Mutex::new(TimeState::new(day_length, time_of_day)),
             resync_all_player_states: tokio::sync::watch::channel(()).0,
             entities: Arc::new(entities::EntityManager::new(
