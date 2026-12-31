@@ -136,7 +136,7 @@ impl BoundAction {
     pub(crate) const QUICK_POPUP_ACTIONS: &[BoundAction] = &[BoundAction::QuickInventory];
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub(crate) struct KeybindSettings {
     pub(crate) camera_sensitivity: f64,

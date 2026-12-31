@@ -106,6 +106,7 @@ dashmap = "6.1.0"
 itertools = "0.14.0"
 glyph_brush = "0.7.12"
 windows-sys = ">=0.59"
+derivative = "2.2.0"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = ">=0.59", features = ["Win32_System_Threading"] }

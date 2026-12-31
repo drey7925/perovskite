@@ -266,15 +266,25 @@ impl EguiUi {
         }
 
         if self.settings_menu_open {
-            match draw_settings_menu(
-                ctx,
-                &client_state.settings,
-                &mut self.prospective_settings,
-                input_capture,
-                vk_ctx,
-            ) {
-                ControlFlow::Continue(()) => {}
-                ControlFlow::Break(should_recreate) => {
+            let max_height = (ctx.available_rect().height() - 96.0).max(128.0);
+            let result = egui::Window::new("Settings")
+                .max_height(max_height)
+                .show(ctx, |ui| {
+                    draw_settings_menu(
+                        ui,
+                        &client_state.settings,
+                        &mut self.prospective_settings,
+                        input_capture,
+                        vk_ctx,
+                        true,
+                    )
+                });
+            match result
+                .map(|x| x.inner)
+                .unwrap_or(Some(ControlFlow::Continue(())))
+            {
+                Some(ControlFlow::Continue(())) | None => {}
+                Some(ControlFlow::Break(should_recreate)) => {
                     if should_recreate {
                         vk_ctx.request_recreate();
                     }

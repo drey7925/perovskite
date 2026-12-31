@@ -64,8 +64,8 @@ use crate::{
 mod client_workers;
 pub(crate) mod mesh_worker;
 
-const MIN_PROTOCOL_VERSION: u32 = 11;
-const MAX_PROTOCOL_VERSION: u32 = 11;
+pub(crate) const MIN_PROTOCOL_VERSION: u32 = 11;
+pub(crate) const MAX_PROTOCOL_VERSION: u32 = 11;
 
 pub(crate) enum ConnectionTarget {
     Grpc {

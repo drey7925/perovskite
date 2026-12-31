@@ -4,6 +4,7 @@ use super::input::KeybindSettings;
 use crate::vulkan::shaders::LiveRenderConfig;
 use crate::vulkan::{SelectedFormats, VulkanContext};
 use anyhow::{Context, Result};
+use derivative::Derivative;
 use perovskite_core::protocol::audio::SoundSource;
 use serde::{Deserialize, Serialize};
 use vulkano::format::Format;
@@ -39,7 +40,7 @@ impl Supersampling {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(default)]
 pub(crate) struct RenderSettings {
     pub(crate) num_mesh_workers: usize,
@@ -130,7 +131,7 @@ impl Default for RenderSettings {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(default)]
 pub(crate) struct DisplaySettings {
     pub(crate) hover_text_on_bottom_panel: bool,
@@ -144,7 +145,7 @@ impl Default for DisplaySettings {
     }
 }
 
-#[derive(Copy, Clone, Serialize, Deserialize, Debug)]
+#[derive(Copy, Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(default)]
 pub(crate) struct AudioVolumes {
     pub(crate) global_volume: f32,
@@ -167,7 +168,8 @@ impl AudioVolumes {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug, Derivative)]
+#[derivative(PartialEq)]
 #[serde(default)]
 pub(crate) struct AudioSettings {
     pub(crate) enable_audio: bool,
@@ -175,6 +177,7 @@ pub(crate) struct AudioSettings {
     pub(crate) preferred_output_device: String,
     // The detected audio devices
     #[serde(skip)]
+    #[derivative(PartialEq = "ignore")]
     pub(crate) output_devices: Vec<String>,
 }
 
@@ -215,7 +218,7 @@ impl Default for AudioSettings {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(default)]
 pub(crate) struct DebugSettings {
     pub(crate) extra_entity_debug: bool,
@@ -229,8 +232,9 @@ impl Default for DebugSettings {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug, Default)]
+#[derive(Clone, Serialize, Deserialize, Debug, Default, Derivative)]
 #[serde(default)]
+#[derivative(PartialEq)]
 pub(crate) struct GameSettings {
     pub(crate) input: KeybindSettings,
     pub(crate) display: DisplaySettings,
@@ -242,9 +246,11 @@ pub(crate) struct GameSettings {
     pub(crate) debug: DebugSettings,
     // If set, the settings couldn't be parsed and shouldn't be saved
     #[serde(skip)]
+    #[derivative(PartialEq = "ignore")]
     pub(crate) internal_parsing_failure_message: Option<String>,
 
     #[serde(skip)]
+    #[derivative(PartialEq = "ignore")]
     pub(crate) generation: u64,
 }
 impl GameSettings {
