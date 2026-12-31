@@ -1,5 +1,4 @@
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::{ops::Deref, sync::Arc};
 
@@ -130,6 +129,14 @@ impl MainMenuState {
             return None;
         }
 
+        egui::TopBottomPanel::top("top_panel").show(egui_ctx, |ui| {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                for tab in MenuTab::ALL {
+                    ui.selectable_value(&mut self.active_tab, tab, tab.title());
+                }
+            });
+        });
+
         egui::TopBottomPanel::bottom("bottom_panel").show(egui_ctx, |ui| {
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
                 ui.small(format!(
@@ -151,12 +158,6 @@ impl MainMenuState {
                 if !self.should_enable_main_controls(game_state) {
                     ui.disable();
                 }
-                // tab selector
-                ui.horizontal(|ui| {
-                    for tab in MenuTab::ALL {
-                        ui.selectable_value(&mut self.active_tab, tab, tab.title());
-                    }
-                });
 
                 if self.active_tab != MenuTab::Settings
                     && !matches!(self.active_popup, Popup::SettingsNotSaved(_))
