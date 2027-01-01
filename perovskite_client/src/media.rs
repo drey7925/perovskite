@@ -94,11 +94,11 @@ impl CacheManager {
             .map(ProjectDirs::cache_dir)
             .map(Into::into);
         if let Some(cache_dir) = &cache_dir {
-            log::info!("Using cache dir: {}", clean_path(cache_dir.clone()));
+            log::info!("Using cache dir: {}", clean_path(&cache_dir));
             if cache_dir.exists() && !cache_dir.is_dir() {
-                panic!("Cache dir is not a directory.");
+                bail!("Cache dir {:?} is not a directory.", clean_path(&cache_dir));
             } else if !cache_dir.exists() {
-                log::info!("Creating cache dir...");
+                log::info!("Creating cache dir {:?}...", clean_path(&cache_dir));
                 std::fs::create_dir_all(cache_dir).unwrap();
             }
         } else {

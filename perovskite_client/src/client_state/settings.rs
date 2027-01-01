@@ -5,6 +5,7 @@ use crate::vulkan::shaders::LiveRenderConfig;
 use crate::vulkan::{SelectedFormats, VulkanContext};
 use anyhow::{Context, Result};
 use derivative::Derivative;
+use directories::ProjectDirs;
 use perovskite_core::protocol::audio::SoundSource;
 use serde::{Deserialize, Serialize};
 use vulkano::format::Format;
@@ -252,6 +253,13 @@ pub(crate) struct GameSettings {
     #[serde(skip)]
     #[derivative(PartialEq = "ignore")]
     pub(crate) generation: u64,
+
+    #[serde(skip)]
+    #[derivative(PartialEq = "ignore")]
+    pub(crate) project_dirs: Option<ProjectDirs>,
+
+    pub(crate) cache_dir: PathBuf,
+    pub(crate) singleplayer_worlds_dir: PathBuf,
 }
 impl GameSettings {
     pub(crate) fn save_to_disk(&self) -> Result<()> {
@@ -267,21 +275,28 @@ impl GameSettings {
         let config_file = config_dir.join(SETTINGS_RON_FILE);
         let config = ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default()).unwrap();
         std::fs::write(&config_file, config)?;
-        log::info!("Saved settings to {}", clean_path(config_file));
+        log::info!("Saved settings to {}", clean_path(&config_file));
         Ok(())
     }
 
     pub(crate) fn load_from_disk() -> Result<Self> {
-        let config_file = directories::ProjectDirs::from("foo", "drey7925", "perovskite")
-            .context("couldn't find config dir")?
-            .config_dir()
-            .join(SETTINGS_RON_FILE);
+        let project_dirs = project_dirs().context("couldn't find config dir")?;
+        let config_file = project_dirs.config_dir().join(SETTINGS_RON_FILE);
         if !config_file.exists() {
-            log::warn!("No settings found at {}", clean_path(config_file));
-            return Ok(Default::default());
+            log::warn!("No settings found at {}", clean_path(&config_file));
+            let mut settings = GameSettings::default();
+            settings.cache_dir = project_dirs.cache_dir().into();
+            settings.singleplayer_worlds_dir = default_singleplayer_worlds_dir()
+                .unwrap_or_else(|| {
+                    log::warn!("Couldn't figure out user directory for singleplayer worlds; putting them in the config directory");
+                    project_dirs.config_dir().join("worlds")
+                })
+                .into();
+            return Ok(settings);
         }
         let config = std::fs::read_to_string(&config_file)?;
-        log::info!("Loaded settings from {}", clean_path(config_file));
+        log::info!("Loaded settings from {}", clean_path(&config_file));
+
         let mut parsed: GameSettings = match ron::from_str(&config) {
             Ok(parsed) => parsed,
             Err(err) => {
@@ -294,6 +309,38 @@ impl GameSettings {
             }
         };
         parsed.input = parsed.input.migrate_scancodes();
+
+        if parsed.cache_dir.as_os_str().is_empty() {
+            log::info!(
+                "Settings file missing cache dir; using default. Likely an old settings file."
+            );
+            parsed.cache_dir = project_dirs.cache_dir().into();
+            if !parsed.cache_dir.exists() {
+                if let Err(e) = std::fs::create_dir_all(&parsed.cache_dir) {
+                    log::error!("Failed to create cache directory: {}", e);
+                }
+            }
+        }
+        if parsed.singleplayer_worlds_dir.as_os_str().is_empty() {
+            log::info!(
+                "Settings file missing singleplayer worlds dir; using default. Likely an old settings file."
+            );
+            parsed.singleplayer_worlds_dir = default_singleplayer_worlds_dir()
+                .unwrap_or_else(|| {
+                    log::warn!("Couldn't figure out user directory for singleplayer worlds; putting them in the config directory");
+                    project_dirs.config_dir().join("worlds")
+                })
+                .into();
+
+            if !parsed.singleplayer_worlds_dir.exists() {
+                if let Err(e) = std::fs::create_dir_all(&parsed.singleplayer_worlds_dir) {
+                    log::error!("Failed to create singleplayer worlds directory: {}", e);
+                }
+            }
+        }
+
+        parsed.project_dirs = Some(project_dirs);
+
         Ok(parsed)
     }
 
@@ -306,11 +353,17 @@ impl GameSettings {
 pub(crate) fn project_dirs() -> Option<directories::ProjectDirs> {
     directories::ProjectDirs::from("foo", "drey7925", "perovskite")
 }
+pub(crate) fn default_singleplayer_worlds_dir() -> Option<PathBuf> {
+    let user_dirs = directories::UserDirs::new()?;
+    user_dirs
+        .document_dir()
+        .map(|x| x.join("Perovskite worlds"))
+}
 
 /// Replaces the user's home directory with an environment variable.
 /// Selfishly, I use this to avoid showing my username when publicly streaming
 /// a development session that might show the client log.
-pub fn clean_path(path: PathBuf) -> String {
+pub fn clean_path(path: &PathBuf) -> String {
     let user_dirs = directories::UserDirs::new();
     if let Some(user_dirs) = user_dirs {
         if cfg!(target_os = "windows") {

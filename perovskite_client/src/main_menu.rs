@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::ops::ControlFlow;
+use std::path::PathBuf;
 use std::{ops::Deref, sync::Arc};
 
 use crate::client_state::input::{BoundAction, Keybind, KeybindSettings};
@@ -19,6 +20,7 @@ use crate::{
 };
 use anyhow::Context;
 use arc_swap::ArcSwap;
+use directories::ProjectDirs;
 use egui::{CollapsingHeader, Color32, FontId, InnerResponse, Key, Layout, RichText, TextEdit, Ui};
 use rustc_hash::FxHashMap;
 use tokio::sync::{oneshot, watch};
@@ -668,6 +670,11 @@ pub(crate) fn draw_settings_menu(
                 .show(ui, |ui| {
                     draw_audio_settings(ui, &old_settings, prospective_settings);
                 });
+            CollapsingHeader::new("Game folders")
+                .default_open(false)
+                .show(ui, |ui| {
+                    draw_folder_settings(ui, &old_settings, prospective_settings);
+                });
             CollapsingHeader::new("Build info")
                 .default_open(false)
                 .show(ui, |ui| {
@@ -1269,6 +1276,104 @@ fn draw_audio_settings(ui: &mut Ui, old: &GameSettings, new: &mut GameSettings) 
                 .response
                 .on_hover_text(PREFERRED_OUTPUT_DEVICE_HOVER_TEXT);
             new.audio.preferred_output_device = preferred_device;
+            ui.end_row();
+        });
+}
+
+fn draw_folder_settings(ui: &mut Ui, old: &GameSettings, new: &mut GameSettings) {
+    let config_dir = old.project_dirs.as_ref().map(ProjectDirs::config_dir);
+    const TEXT_SIZE: egui::Vec2 = egui::Vec2::new(256.0, 0.0);
+    egui::Grid::new("folders_grid")
+        .num_columns(3)
+        .spacing([40.0, 4.0])
+        .striped(true)
+        .show(ui, |ui| {
+            ui.label("Settings");
+            ui.add(
+                TextEdit::singleline(
+                    &mut config_dir
+                        .map(|p| p.display().to_string())
+                        .unwrap_or("???".to_string())
+                        // make immutable textbuffer for egui
+                        .as_str(),
+                )
+                .min_size(TEXT_SIZE),
+            );
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(config_dir.is_some(), egui::Button::new("📁"))
+                    .clicked()
+                {
+                    if let Some(dir) = &config_dir {
+                        let _ = open::that_detached(dir);
+                    }
+                };
+            });
+            ui.end_row();
+
+            ui.label(rt("Cache", &old.cache_dir, &new.cache_dir));
+            let mut cache_string = new.cache_dir.to_string_lossy().into_owned();
+            if ui
+                .add(TextEdit::singleline(&mut cache_string).min_size(TEXT_SIZE))
+                .changed()
+            {
+                new.cache_dir = PathBuf::from(cache_string);
+            };
+
+            ui.horizontal(|ui| {
+                if ui
+                    .add(egui::Button::new("📁"))
+                    .on_hover_text("Open...")
+                    .clicked()
+                {
+                    let _ = open::that_detached(&new.cache_dir);
+                };
+                if ui
+                    .add(egui::Button::new("🔎"))
+                    .on_hover_text("Browse...")
+                    .clicked()
+                {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        new.cache_dir = dir;
+                    }
+                };
+            });
+            ui.end_row();
+
+            ui.label(rt(
+                "Singleplayer worlds",
+                &old.singleplayer_worlds_dir,
+                &new.singleplayer_worlds_dir,
+            ));
+            let mut cache_string = new.singleplayer_worlds_dir.to_string_lossy().into_owned();
+            if ui
+                .add(TextEdit::singleline(&mut cache_string).min_size(TEXT_SIZE))
+                .changed()
+            {
+                new.singleplayer_worlds_dir = PathBuf::from(cache_string);
+            };
+
+            ui.horizontal(|ui| {
+                if ui
+                    .add(egui::Button::new("📁"))
+                    .on_hover_text("Open...")
+                    .clicked()
+                {
+                    let _ = open::that_detached(&new.singleplayer_worlds_dir);
+                };
+                if ui
+                    .add(egui::Button::new("🔎"))
+                    .on_hover_text("Browse...")
+                    .clicked()
+                {
+                    // todo: this is synchronous, refactor out a settings state and store the async file-picker
+                    // join-handle there instead + disable the settings dialog while a picker is open.
+                    // While we're at it, move old and prospective settings into there.
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        new.singleplayer_worlds_dir = dir;
+                    }
+                };
+            });
             ui.end_row();
         });
 }
