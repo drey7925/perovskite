@@ -8,7 +8,6 @@ use image::{DynamicImage, RgbImage};
 use texture_packer::{importer::ImageImporter, Rect, TexturePacker};
 
 use self::{egui_ui::EguiUi, hud::GameHud};
-use crate::client_state::settings::GameSettings;
 use crate::media::load_or_generate_image;
 use crate::{
     client_state::items::ClientItemManager,
@@ -19,7 +18,6 @@ use crate::{
     },
 };
 use anyhow::{bail, Error, Result};
-use arc_swap::ArcSwap;
 use perovskite_core::protocol::items::item_def::Appearance;
 
 /// Item UI texture atlas: holds the egui-side texture and per-item pixel rects.
@@ -49,7 +47,6 @@ pub(crate) async fn make_uis(
     cache_manager: &mut CacheManager,
     ctx: Arc<VulkanContext>,
     block_renderer: &BlockRenderer,
-    settings: Arc<ArcSwap<GameSettings>>,
 ) -> Result<(GameHud, EguiUi)> {
     let (texture_atlas, texture_coords) =
         build_texture_atlas(&item_defs, cache_manager, ctx, block_renderer).await?;
@@ -73,7 +70,7 @@ pub(crate) async fn make_uis(
         minimap: None,
     };
 
-    let egui_ui = EguiUi::new(item_atlas, item_defs.clone(), settings);
+    let egui_ui = EguiUi::new(item_atlas, item_defs.clone());
 
     Ok((hud, egui_ui))
 }

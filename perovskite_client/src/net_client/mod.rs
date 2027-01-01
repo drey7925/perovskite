@@ -402,7 +402,6 @@ pub(crate) async fn connect_to_game<T: PerovskiteGrpcStub>(
         &mut cache_manager,
         vk_ctx.clone(),
         &block_renderer,
-        settings.clone(),
     )
     .await?;
 

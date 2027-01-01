@@ -192,6 +192,7 @@ impl AudioSettings {
             .output_devices()?
             .map(|d| d.name().unwrap_or(String::from("")))
             .collect();
+        log::info!("Detected {} audio devices", self.output_devices.len());
         Ok(())
     }
 }

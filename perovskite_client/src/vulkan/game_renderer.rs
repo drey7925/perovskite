@@ -1114,6 +1114,9 @@ impl GameRenderer {
     }
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+        // Some egui menus need tokio for rfd file pickers.
+        let _handle = self.rt.enter();
+
         let mut game_lock = self.game.lock();
 
         game_lock.update_if_connected(&self.vk_wnd, event_loop);

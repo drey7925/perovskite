@@ -46,7 +46,7 @@ pub(crate) struct MainMenuState {
     confirm_pass_field: String,
     previous_servers: Vec<String>,
     settings: Arc<ArcSwap<GameSettings>>,
-    prospective_settings: GameSettings,
+    settings_menu_state: Option<SettingsMenuState>,
     active_tab: MenuTab,
     active_popup: Popup,
 }
@@ -82,17 +82,8 @@ enum Popup {
 }
 
 impl MainMenuState {
-    pub(crate) fn new(settings: Arc<ArcSwap<GameSettings>>, load_audio_devices: bool) -> Self {
+    pub(crate) fn new(settings: Arc<ArcSwap<GameSettings>>) -> Self {
         let settings_guard = settings.load();
-        let mut prospective_settings = (**settings_guard).clone();
-        if load_audio_devices {
-            match prospective_settings.audio.fill_audio_devices() {
-                Ok(_) => {}
-                Err(e) => {
-                    log::error!("Failure loading audio devices: {}", e);
-                }
-            }
-        }
 
         let active_popup = if settings_guard.internal_parsing_failure_message.is_some() {
             Popup::SettingsParseError
@@ -110,7 +101,7 @@ impl MainMenuState {
             confirm_pass_field: "".to_string(),
             previous_servers: settings_guard.previous_servers.clone(),
             settings,
-            prospective_settings,
+            settings_menu_state: None,
             active_tab: MenuTab::Multiplayer,
             active_popup,
         }
@@ -134,7 +125,11 @@ impl MainMenuState {
         egui::TopBottomPanel::top("top_panel").show(egui_ctx, |ui| {
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
                 for tab in MenuTab::ALL {
-                    ui.selectable_value(&mut self.active_tab, tab, tab.title());
+                    ui.selectable_value(
+                        &mut self.active_tab,
+                        tab,
+                        RichText::new(tab.title()).size(16.0),
+                    );
                 }
             });
         });
@@ -160,10 +155,13 @@ impl MainMenuState {
                 if !self.should_enable_main_controls(game_state) {
                     ui.disable();
                 }
+                if self.settings_menu_state.as_ref().is_some_and(|x| x.file_picker_open()) {
+                    ui.disable();
+                }
 
                 if self.active_tab != MenuTab::Settings
                     && !matches!(self.active_popup, Popup::SettingsNotSaved(_))
-                    && self.prospective_settings != **self.settings.load()
+                    && self.settings_menu_state.as_ref().is_some_and(|x| x.has_unsaved_changes())
                 {
                     self.active_popup = Popup::SettingsNotSaved(self.active_tab);
                     self.active_tab = MenuTab::Settings;
@@ -173,11 +171,11 @@ impl MainMenuState {
                     MenuTab::Multiplayer => self.multiplayer_menu(ui, game_state),
                     MenuTab::Singleplayer => self.singleplayer_menu(ui, game_state),
                     MenuTab::Settings => {
+                        let settings_mut = self.settings_menu_state.get_or_insert_with(|| SettingsMenuState::new(self.settings.clone()));
+
                         if let Some(vk_ctx) = vk_ctx {
-                            if let ControlFlow::Break(true) = draw_settings_menu(
+                            if let ControlFlow::Break(true) = settings_mut.draw_settings_menu(
                                 ui,
-                                &self.settings,
-                                &mut self.prospective_settings,
                                 input_capture,
                                 vk_ctx,
                                 false, // this settings pane is in a tab, don't show cancel button
@@ -233,19 +231,20 @@ impl MainMenuState {
                                 || ui.input(|i| i.key_pressed(egui::Key::Enter))
                             {
                                 if save_settings(
-                                    vk_ctx.map(|x| x.context()),
+                                    vk_ctx.as_ref().map(|x| x.context()),
                                     &self.settings,
-                                    &mut self.prospective_settings,
+                                    &mut self.settings_menu_state.take().unwrap().prospective,
                                 ) {
                                     if let Some(vk_ctx) = vk_ctx {
                                         vk_ctx.request_recreate();
                                     }
                                 }
+                                self.settings_menu_state = None;
                                 self.active_popup = Popup::None;
                                 self.active_tab = next;
                             }
                             if ui.button("Discard").clicked() {
-                                self.prospective_settings = (**self.settings.load()).clone();
+                                self.settings_menu_state = None;
                                 self.active_popup = Popup::None;
                                 self.active_tab = next;
                             }
@@ -566,7 +565,7 @@ impl MainMenu {
 
         MainMenu {
             egui_gui,
-            state: MainMenuState::new(settings, true),
+            state: MainMenuState::new(settings),
         }
     }
 
@@ -628,95 +627,281 @@ fn make_connection_request(
     (state, request)
 }
 
-/// Returns true if the swapchain should be recreated.
-pub(crate) fn draw_settings_menu(
-    ui: &mut egui::Ui,
-    settings: &ArcSwap<GameSettings>,
-    prospective_settings: &mut GameSettings,
-    input_capture: &mut InputCapture,
-    vk_ctx: &VulkanContext,
-    show_cancel_button: bool,
-) -> ControlFlow<bool, ()> {
-    let mut result = ControlFlow::Continue(());
-    let old_settings = (**settings.load()).clone();
-    ui.label("Mouse over the name of a setting to view its description.");
-    if prospective_settings
-        .internal_parsing_failure_message
-        .is_some()
-    {
-        ui.label("Warning: Settings file is corrupt; saving will overwrite with default settings.");
-    }
-    egui::ScrollArea::vertical()
-        .max_height(ui.available_height() - 16.0)
-        .show(ui, |ui| {
-            CollapsingHeader::new("Input settings")
-                .default_open(true)
-                .show(ui, |ui| {
-                    draw_input_settings(ui, &old_settings, prospective_settings, input_capture);
-                });
+enum FolderPicker {
+    CacheFolder,
+    SingleplayerFolder,
+}
 
-            CollapsingHeader::new("Display settings")
-                .default_open(true)
-                .show(ui, |ui| {
-                    draw_display_settings(ui, &old_settings, prospective_settings);
-                });
-            CollapsingHeader::new("Render settings")
-                .default_open(true)
-                .show(ui, |ui| {
-                    draw_render_settings(ui, &old_settings, prospective_settings, vk_ctx);
-                });
-            CollapsingHeader::new("Audio settings")
-                .default_open(true)
-                .show(ui, |ui| {
-                    draw_audio_settings(ui, &old_settings, prospective_settings);
-                });
-            CollapsingHeader::new("Game folders")
-                .default_open(false)
-                .show(ui, |ui| {
-                    draw_folder_settings(ui, &old_settings, prospective_settings);
-                });
-            CollapsingHeader::new("Build info")
-                .default_open(false)
-                .show(ui, |ui| {
-                    ui.add(egui::Label::new(BUILD_INFO));
-                    if ui.button("Copy to clipboard").clicked() {
-                        ui.ctx().copy_text(BUILD_INFO.to_string());
-                    }
-                });
+pub(crate) struct SettingsMenuState {
+    old: Arc<ArcSwap<GameSettings>>,
+    prospective: GameSettings,
+    active_folder_picker: Option<(
+        FolderPicker,
+        tokio::task::JoinHandle<Option<rfd::FileHandle>>,
+    )>,
+}
+impl SettingsMenuState {
+    pub(crate) fn new(settings: Arc<ArcSwap<GameSettings>>) -> Self {
+        let mut prospective = (**settings.load()).clone();
+        match prospective.audio.fill_audio_devices() {
+            Ok(_) => {}
+            Err(e) => {
+                log::error!("Failure loading audio devices: {}", e);
+                prospective.audio.output_devices.clear();
+                prospective
+                    .audio
+                    .output_devices
+                    .push("[No devices]".to_string());
+            }
+        };
+
+        Self {
+            prospective,
+            old: settings,
+            active_folder_picker: None,
+        }
+    }
+
+    pub(crate) fn has_unsaved_changes(&self) -> bool {
+        self.prospective != **self.old.load()
+    }
+    /// Returns true if the swapchain should be recreated.
+    pub(crate) fn draw_settings_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        input_capture: &mut InputCapture,
+        vk_ctx: &VulkanContext,
+        show_cancel_button: bool,
+    ) -> ControlFlow<bool, ()> {
+        if self.active_folder_picker.is_some() {
+            ui.disable();
+        }
+
+        let mut result = ControlFlow::Continue(());
+        let old_settings = (**self.old.load()).clone();
+        ui.label("Mouse over the name of a setting to view its description.");
+        if self.prospective.internal_parsing_failure_message.is_some() {
+            ui.label(
+                "Warning: Settings file is corrupt; saving will overwrite with default settings.",
+            );
+        }
+        egui::ScrollArea::vertical()
+            .max_height(ui.available_height() - 16.0)
+            .show(ui, |ui| {
+                CollapsingHeader::new("Input settings")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        draw_input_settings(
+                            ui,
+                            &old_settings,
+                            &mut self.prospective,
+                            input_capture,
+                        );
+                    });
+
+                CollapsingHeader::new("Display settings")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        draw_display_settings(ui, &old_settings, &mut self.prospective);
+                    });
+                CollapsingHeader::new("Render settings")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        draw_render_settings(ui, &old_settings, &mut self.prospective, vk_ctx);
+                    });
+                CollapsingHeader::new("Audio settings")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        draw_audio_settings(ui, &old_settings, &mut self.prospective);
+                    });
+                CollapsingHeader::new("Game folders")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        self.draw_folder_settings(ui, &old_settings);
+                    });
+                CollapsingHeader::new("Build info")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(BUILD_INFO));
+                        if ui.button("Copy to clipboard").clicked() {
+                            ui.ctx().copy_text(BUILD_INFO.to_string());
+                        }
+                    });
+            });
+        ui.with_layout(Layout::left_to_right(egui::Align::Min), |ui| {
+            let save_button = egui::Button::new("Save");
+            if ui.add(save_button).clicked() {
+                result = ControlFlow::Break(save_settings(
+                    Some(vk_ctx),
+                    &self.old,
+                    &mut self.prospective,
+                ));
+            }
+            let revert_button = egui::Button::new("Revert");
+            if ui.add(revert_button).clicked() {
+                self.prospective = old_settings.clone();
+            }
+            if show_cancel_button {
+                let cancel_button = egui::Button::new("Cancel");
+                if ui.add(cancel_button).clicked() {
+                    result = ControlFlow::Break(false);
+                }
+            }
         });
-    ui.with_layout(Layout::left_to_right(egui::Align::Min), |ui| {
-        let save_button = egui::Button::new("Save");
-        if ui.add(save_button).clicked() {
-            result =
-                ControlFlow::Break(save_settings(Some(vk_ctx), settings, prospective_settings));
-        }
-        let revert_button = egui::Button::new("Revert");
-        if ui.add(revert_button).clicked() {
-            *prospective_settings = old_settings.clone();
-        }
-        if show_cancel_button {
-            let cancel_button = egui::Button::new("Cancel");
-            if ui.add(cancel_button).clicked() {
-                result = ControlFlow::Break(false);
+        result
+    }
+
+    pub(crate) fn file_picker_open(&self) -> bool {
+        self.active_folder_picker.is_some()
+    }
+
+    fn draw_folder_settings(&mut self, ui: &mut Ui, old: &GameSettings) {
+        if let Some((folder, task)) = self.active_folder_picker.as_mut() {
+            if task.is_finished() {
+                // This is incredibly messy, and a reflection of the fact that I started this
+                // project, and locked in a bunch of design decisions, before I really understood
+                // async and runtimes. We're on the main thread, which at the time of writing should
+                // be driven synchronously and/or with the OS-provided event loop, not a tokio event
+                // loop. However, this may change at some point in the future.
+                //
+                // While there's a fun angle toward trying a single-threaded tokio runtime in this
+                // project someday, that's pretty unlikely because of how deep the issues run.
+                //
+                // For now, we are assured that when we are in a menu, we have a handle to the tokio
+                // runtime.
+                let result = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(task)
+                });
+                if let Ok(Some(path)) = result {
+                    match folder {
+                        FolderPicker::CacheFolder => {
+                            self.prospective.cache_dir = path.path().to_path_buf()
+                        }
+                        FolderPicker::SingleplayerFolder => {
+                            self.prospective.singleplayer_worlds_dir = path.path().to_path_buf()
+                        }
+                    }
+                } else {
+                    log::error!("Folder picker failed for cache: {result:?}");
+                }
+                self.active_folder_picker = None;
             }
         }
-    });
-    result
+
+        let config_dir = self
+            .prospective
+            .project_dirs
+            .as_ref()
+            .map(ProjectDirs::config_dir);
+        const TEXT_SIZE: egui::Vec2 = egui::Vec2::new(256.0, 0.0);
+        egui::Grid::new("folders_grid")
+            .num_columns(3)
+            .spacing([40.0, 4.0])
+            .striped(true)
+            .show(ui, |ui| {
+                ui.label("Settings");
+                ui.add(
+                    TextEdit::singleline(
+                        &mut config_dir
+                            .map(|p| p.display().to_string())
+                            .unwrap_or("???".to_string())
+                            // make immutable textbuffer for egui
+                            .as_str(),
+                    )
+                    .min_size(TEXT_SIZE),
+                );
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(config_dir.is_some(), egui::Button::new("📁"))
+                        .clicked()
+                    {
+                        if let Some(dir) = &config_dir {
+                            let _ = open::that_detached(dir);
+                        }
+                    };
+                });
+                ui.end_row();
+
+                ui.label(rt("Cache", &old.cache_dir, &self.prospective.cache_dir));
+                let mut cache_string = self.prospective.cache_dir.to_string_lossy().into_owned();
+                if ui
+                    .add(TextEdit::singleline(&mut cache_string).min_size(TEXT_SIZE))
+                    .changed()
+                {
+                    self.prospective.cache_dir = PathBuf::from(cache_string);
+                };
+
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Button::new("📁"))
+                        .on_hover_text("Open...")
+                        .clicked()
+                    {
+                        let _ = open::that_detached(&self.prospective.cache_dir);
+                    };
+                    if ui
+                        .add(egui::Button::new("🔎"))
+                        .on_hover_text("Browse...")
+                        .clicked()
+                    {
+                        let task = tokio::spawn(rfd::AsyncFileDialog::new().pick_folder());
+                        self.active_folder_picker = Some((FolderPicker::CacheFolder, task));
+                    };
+                });
+                ui.end_row();
+
+                ui.label(rt(
+                    "Singleplayer worlds",
+                    &old.singleplayer_worlds_dir,
+                    &self.prospective.singleplayer_worlds_dir,
+                ));
+                let mut cache_string = self
+                    .prospective
+                    .singleplayer_worlds_dir
+                    .to_string_lossy()
+                    .into_owned();
+                if ui
+                    .add(TextEdit::singleline(&mut cache_string).min_size(TEXT_SIZE))
+                    .changed()
+                {
+                    self.prospective.singleplayer_worlds_dir = PathBuf::from(cache_string);
+                };
+
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Button::new("📁"))
+                        .on_hover_text("Open...")
+                        .clicked()
+                    {
+                        let _ = open::that_detached(&self.prospective.singleplayer_worlds_dir);
+                    };
+                    if ui
+                        .add(egui::Button::new("🔎"))
+                        .on_hover_text("Browse...")
+                        .clicked()
+                    {
+                        let task = tokio::spawn(rfd::AsyncFileDialog::new().pick_folder());
+                        self.active_folder_picker = Some((FolderPicker::SingleplayerFolder, task));
+                    };
+                });
+                ui.end_row();
+            });
+    }
 }
 
 fn save_settings(
     vk_ctx: Option<&VulkanContext>,
-    settings: &ArcSwap<GameSettings>,
+    dst: &ArcSwap<GameSettings>,
     prospective_settings: &mut GameSettings,
 ) -> bool {
     prospective_settings.generation += 1;
-    settings.store(Arc::new(prospective_settings.clone()));
+    dst.store(Arc::new(prospective_settings.clone()));
     if let Err(e) = prospective_settings.save_to_disk() {
         log::error!("Failure saving settings: {}", e);
     }
     if let Some(vk_ctx) = vk_ctx {
         prospective_settings.render.build_global_config(vk_ctx)
-            != settings.load().render.build_global_config(vk_ctx)
+            != dst.load().render.build_global_config(vk_ctx)
     } else {
         false
     }
@@ -1265,7 +1450,7 @@ fn draw_audio_settings(ui: &mut Ui, old: &GameSettings, new: &mut GameSettings) 
                 .selected_text(selected_audio_device)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut preferred_device, String::new(), "No preference");
-                    for device in &old.audio.output_devices {
+                    for device in &new.audio.output_devices {
                         ui.selectable_value(
                             &mut preferred_device,
                             device.to_string(),
@@ -1276,104 +1461,6 @@ fn draw_audio_settings(ui: &mut Ui, old: &GameSettings, new: &mut GameSettings) 
                 .response
                 .on_hover_text(PREFERRED_OUTPUT_DEVICE_HOVER_TEXT);
             new.audio.preferred_output_device = preferred_device;
-            ui.end_row();
-        });
-}
-
-fn draw_folder_settings(ui: &mut Ui, old: &GameSettings, new: &mut GameSettings) {
-    let config_dir = old.project_dirs.as_ref().map(ProjectDirs::config_dir);
-    const TEXT_SIZE: egui::Vec2 = egui::Vec2::new(256.0, 0.0);
-    egui::Grid::new("folders_grid")
-        .num_columns(3)
-        .spacing([40.0, 4.0])
-        .striped(true)
-        .show(ui, |ui| {
-            ui.label("Settings");
-            ui.add(
-                TextEdit::singleline(
-                    &mut config_dir
-                        .map(|p| p.display().to_string())
-                        .unwrap_or("???".to_string())
-                        // make immutable textbuffer for egui
-                        .as_str(),
-                )
-                .min_size(TEXT_SIZE),
-            );
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(config_dir.is_some(), egui::Button::new("📁"))
-                    .clicked()
-                {
-                    if let Some(dir) = &config_dir {
-                        let _ = open::that_detached(dir);
-                    }
-                };
-            });
-            ui.end_row();
-
-            ui.label(rt("Cache", &old.cache_dir, &new.cache_dir));
-            let mut cache_string = new.cache_dir.to_string_lossy().into_owned();
-            if ui
-                .add(TextEdit::singleline(&mut cache_string).min_size(TEXT_SIZE))
-                .changed()
-            {
-                new.cache_dir = PathBuf::from(cache_string);
-            };
-
-            ui.horizontal(|ui| {
-                if ui
-                    .add(egui::Button::new("📁"))
-                    .on_hover_text("Open...")
-                    .clicked()
-                {
-                    let _ = open::that_detached(&new.cache_dir);
-                };
-                if ui
-                    .add(egui::Button::new("🔎"))
-                    .on_hover_text("Browse...")
-                    .clicked()
-                {
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        new.cache_dir = dir;
-                    }
-                };
-            });
-            ui.end_row();
-
-            ui.label(rt(
-                "Singleplayer worlds",
-                &old.singleplayer_worlds_dir,
-                &new.singleplayer_worlds_dir,
-            ));
-            let mut cache_string = new.singleplayer_worlds_dir.to_string_lossy().into_owned();
-            if ui
-                .add(TextEdit::singleline(&mut cache_string).min_size(TEXT_SIZE))
-                .changed()
-            {
-                new.singleplayer_worlds_dir = PathBuf::from(cache_string);
-            };
-
-            ui.horizontal(|ui| {
-                if ui
-                    .add(egui::Button::new("📁"))
-                    .on_hover_text("Open...")
-                    .clicked()
-                {
-                    let _ = open::that_detached(&new.singleplayer_worlds_dir);
-                };
-                if ui
-                    .add(egui::Button::new("🔎"))
-                    .on_hover_text("Browse...")
-                    .clicked()
-                {
-                    // todo: this is synchronous, refactor out a settings state and store the async file-picker
-                    // join-handle there instead + disable the settings dialog while a picker is open.
-                    // While we're at it, move old and prospective settings into there.
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        new.singleplayer_worlds_dir = dir;
-                    }
-                };
-            });
             ui.end_row();
         });
 }

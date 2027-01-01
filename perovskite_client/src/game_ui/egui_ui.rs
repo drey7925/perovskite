@@ -18,17 +18,15 @@ use super::TextureAtlas;
 use super::hud::render_number;
 use super::{get_texture, FRAME_UNSELECTED};
 use crate::client_state::items::InventoryViewManager;
-use crate::client_state::settings::GameSettings;
 use crate::client_state::tool_controller::ToolState;
 use crate::client_state::{ClientPerformanceMetrics, GameAction, InventoryAction};
-use crate::main_menu::{draw_settings_menu, InputCapture};
+use crate::main_menu::{InputCapture, SettingsMenuState};
 use crate::vulkan::shaders::flat_texture::{FlatTextureDrawBuilder, FlatTextureDrawCall};
 use crate::vulkan::{VulkanContext, VulkanWindow};
 use crate::{
     client_state::{items::ClientItemManager, ClientState},
     vulkan::Texture2DHolder,
 };
-use arc_swap::ArcSwap;
 use egui::load::SizedTexture;
 use egui_plot::{BarChart, Orientation, PlotPoint, PlotPoints};
 use parking_lot::MutexGuard;
@@ -89,7 +87,7 @@ pub(crate) struct EguiUi {
 
     inventory_open: bool,
     pause_menu_open: bool,
-    settings_menu_open: bool,
+    settings_menu: Option<SettingsMenuState>,
     chat_open: bool,
     chat_force_request_focus: bool,
     chat_force_cursor_to_end: bool,
@@ -116,24 +114,19 @@ pub(crate) struct EguiUi {
     chat_message_input: String,
     chat_scroll_counter: usize,
 
-    prospective_settings: GameSettings,
     server_perf_records: ServerPerformanceMetrics,
     client_perf_records: ClientPerformanceMetrics,
 
     status_bar: Option<(Instant, String)>,
 }
 impl EguiUi {
-    pub(crate) fn new(
-        item_atlas: Arc<TextureAtlas>,
-        item_defs: Arc<ClientItemManager>,
-        settings: Arc<ArcSwap<GameSettings>>,
-    ) -> EguiUi {
+    pub(crate) fn new(item_atlas: Arc<TextureAtlas>, item_defs: Arc<ClientItemManager>) -> EguiUi {
         EguiUi {
             item_atlas,
             item_defs,
             inventory_open: false,
             pause_menu_open: false,
-            settings_menu_open: false,
+            settings_menu: None,
             chat_open: false,
             chat_force_request_focus: false,
             chat_force_cursor_to_end: false,
@@ -157,7 +150,6 @@ impl EguiUi {
             chat_message_input: String::new(),
             chat_scroll_counter: 0,
 
-            prospective_settings: (**settings.load()).clone(),
             server_perf_records: ServerPerformanceMetrics::default(),
             client_perf_records: ClientPerformanceMetrics::default(),
             status_bar: None,
@@ -262,22 +254,15 @@ impl EguiUi {
         }
 
         if self.pause_menu_open {
-            self.draw_pause_menu(ctx, client_state, !self.settings_menu_open);
+            self.draw_pause_menu(ctx, client_state, self.settings_menu.is_none());
         }
 
-        if self.settings_menu_open {
+        if let Some(settings_state) = self.settings_menu.as_mut() {
             let max_height = (ctx.available_rect().height() - 96.0).max(128.0);
             let result = egui::Window::new("Settings")
                 .max_height(max_height)
                 .show(ctx, |ui| {
-                    draw_settings_menu(
-                        ui,
-                        &client_state.settings,
-                        &mut self.prospective_settings,
-                        input_capture,
-                        vk_ctx,
-                        true,
-                    )
+                    settings_state.draw_settings_menu(ui, input_capture, vk_ctx, true)
                 });
             match result
                 .map(|x| x.inner)
@@ -288,7 +273,7 @@ impl EguiUi {
                     if should_recreate {
                         vk_ctx.request_recreate();
                     }
-                    self.settings_menu_open = false;
+                    self.settings_menu = None;
                 }
             }
         }
@@ -896,19 +881,8 @@ impl EguiUi {
                     self.pause_menu_open = false;
                 }
                 if ui.add_enabled(true, Button::new("Settings")).clicked() {
-                    self.prospective_settings = (**client_state.settings.load()).clone();
-                    match self.prospective_settings.audio.fill_audio_devices() {
-                        Ok(_) => {}
-                        Err(e) => {
-                            log::error!("Failure loading audio devices: {}", e);
-                            self.prospective_settings.audio.output_devices.clear();
-                            self.prospective_settings
-                                .audio
-                                .output_devices
-                                .push("[No devices]".to_string());
-                        }
-                    };
-                    self.settings_menu_open = true;
+                    self.settings_menu =
+                        Some(SettingsMenuState::new(client_state.settings.clone()));
                 }
                 if ui
                     .add_enabled(true, Button::new("Return to Main Menu"))
