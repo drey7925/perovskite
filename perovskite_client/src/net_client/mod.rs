@@ -57,7 +57,7 @@ use crate::{
         block_types::ClientBlockTypeManager, items::ClientItemManager, settings::GameSettings,
         timekeeper::Timekeeper, ClientState,
     },
-    media::CacheManager,
+    media_cache::CacheManager,
     vulkan::{block_renderer::BlockRenderer, entity_renderer::EntityRenderer},
 };
 
@@ -171,7 +171,7 @@ pub(crate) async fn connect_with_progress(
             match target {
                 ConnectionTarget::Grpc { host } => {
                     let stub = make_grpc_stub(host, &mut progress).await?;
-                    connect_to_game(stub, auth_data, settings, ctx, &mut progress, cancel).await
+                    connect_to_game(stub, auth_data, settings, ctx, &mut progress, cancel, true).await
                 }
                 ConnectionTarget::SingleplayerInProcess {} => {
                     /* still remaining:
@@ -204,7 +204,9 @@ pub(crate) async fn connect_with_progress(
                             }
                         }
                     });
-                    connect_to_game(stub, auth_data, settings, ctx, &mut progress, cancel).await
+                    // Singleplayer: we're loading media from our own process, presumably in our own executable's
+                    // pages; I do not have the hubris to think I can beat the OS page cache.
+                    connect_to_game(stub, auth_data, settings, ctx, &mut progress, cancel, false).await
                 }
             }
         })
@@ -222,6 +224,7 @@ pub(crate) async fn connect_to_game<T: PerovskiteGrpcStub>(
     vk_ctx: Arc<VulkanContext>,
     progress: &mut watch::Sender<LoadingProgress>,
     cancel: CancellationToken,
+    want_cache: bool,
 ) -> Result<Arc<ClientState>> {
     // todo tune depth
     let (tx_send, tx_recv) = mpsc::channel(4);
@@ -293,7 +296,15 @@ pub(crate) async fn connect_to_game<T: PerovskiteGrpcStub>(
     let texture_loader = GrpcTextureLoader {
         connection: client_stub.clone(),
     };
-    let mut cache_manager = CacheManager::new(media_list, Box::new(texture_loader))?;
+    let mut cache_manager = CacheManager::new(
+        media_list,
+        Box::new(texture_loader),
+        if want_cache {
+            Some(settings.load().cache_dir.clone())
+        } else {
+            None
+        },
+    )?;
 
     progress.send_modify(|p| {
         p.finish(

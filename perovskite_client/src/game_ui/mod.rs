@@ -8,10 +8,10 @@ use image::{DynamicImage, RgbImage};
 use texture_packer::{importer::ImageImporter, Rect, TexturePacker};
 
 use self::{egui_ui::EguiUi, hud::GameHud};
-use crate::media::load_or_generate_image;
+use crate::media_cache::load_or_generate_image;
 use crate::{
     client_state::items::ClientItemManager,
-    media::CacheManager,
+    media_cache::CacheManager,
     vulkan::{
         block_renderer::BlockRenderer, mini_renderer::MiniBlockRenderer, Texture2DHolder,
         VulkanContext,

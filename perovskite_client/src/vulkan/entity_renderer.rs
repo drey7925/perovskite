@@ -1,14 +1,14 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
-use crate::{media::CacheManager, vulkan::RectF32};
+use crate::{media_cache::CacheManager, vulkan::RectF32};
 use perovskite_core::protocol::entities as proto;
 use perovskite_core::protocol::render::TextureTransform;
 use rustc_hash::{FxHashMap, FxHashSet};
 use texture_packer::Rect;
 
 use super::{VkAllocator, VulkanContext};
-use crate::media::load_or_generate_image;
+use crate::media_cache::load_or_generate_image;
 use crate::vulkan::atlas::{TextureAtlas, TextureKey};
 use crate::vulkan::shaders::entity_geometry::EntityVertex;
 use crate::vulkan::shaders::VkDrawBufferGpu;

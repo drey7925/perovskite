@@ -22,6 +22,7 @@ use anyhow::Context;
 use arc_swap::ArcSwap;
 use directories::ProjectDirs;
 use egui::{CollapsingHeader, Color32, FontId, InnerResponse, Key, Layout, RichText, TextEdit, Ui};
+use perovskite_game_api::default_game::game_settings::DefaultGameSettings;
 use rustc_hash::FxHashMap;
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;

@@ -30,7 +30,7 @@ use crate::client_state::entities::GameEntity;
 use crate::client_state::settings::GameSettings;
 use crate::client_state::timekeeper::Timekeeper;
 use crate::client_state::ClientState;
-use crate::media::CacheManager;
+use crate::media_cache::CacheManager;
 
 // Public for testing
 pub struct EngineHandle {

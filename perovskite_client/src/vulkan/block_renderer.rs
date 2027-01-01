@@ -49,7 +49,7 @@ use crate::client_state::chunk::{
 };
 use crate::client_state::settings::GameSettings;
 use crate::client_state::ClientState;
-use crate::media::{load_or_generate_image, CacheManager};
+use crate::media_cache::{load_or_generate_image, CacheManager};
 use crate::vulkan::atlas::{TextureAtlas, TextureKey};
 use crate::vulkan::shaders::cube_geometry::{
     CubeDrawStep, CubeGeometryDrawCall, CubeGeometryVertex,

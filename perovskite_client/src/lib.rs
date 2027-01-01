@@ -20,7 +20,7 @@ pub(crate) mod fonts;
 pub(crate) mod game_ui;
 pub(crate) mod loading_diagram;
 pub(crate) mod main_menu;
-pub(crate) mod media;
+pub(crate) mod media_cache;
 pub(crate) mod net_client;
 pub mod vulkan;
 

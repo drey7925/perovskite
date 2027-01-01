@@ -88,18 +88,19 @@ impl CacheManager {
     pub(crate) fn new(
         media_list: ListMediaResponse,
         loader: Box<dyn AsyncMediaLoader + Send + Sync + 'static>,
+        mut cache_dir: Option<PathBuf>,
     ) -> Result<CacheManager> {
-        let cache_dir: Option<PathBuf> = project_dirs()
-            .as_ref()
-            .map(ProjectDirs::cache_dir)
-            .map(Into::into);
-        if let Some(cache_dir) = &cache_dir {
-            log::info!("Using cache dir: {}", clean_path(&cache_dir));
-            if cache_dir.exists() && !cache_dir.is_dir() {
-                bail!("Cache dir {:?} is not a directory.", clean_path(&cache_dir));
-            } else if !cache_dir.exists() {
-                log::info!("Creating cache dir {:?}...", clean_path(&cache_dir));
-                std::fs::create_dir_all(cache_dir).unwrap();
+        if let Some(chosen_dir) = &cache_dir {
+            log::info!("Using cache dir: {}", clean_path(&chosen_dir));
+            if chosen_dir.exists() && !chosen_dir.is_dir() {
+                log::warn!(
+                    "Cache dir {:?} is not a directory. Content will not be cached.",
+                    clean_path(&chosen_dir)
+                );
+                cache_dir = None;
+            } else if !chosen_dir.exists() {
+                log::info!("Creating cache dir {:?}...", clean_path(&chosen_dir));
+                std::fs::create_dir_all(chosen_dir).unwrap();
             }
         } else {
             log::warn!("Couldn't find cache dir. Content will not be cached.");
