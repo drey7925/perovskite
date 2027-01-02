@@ -14,8 +14,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use std::env::temp_dir;
 use std::fmt::Debug;
+use std::path::Path;
 use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
@@ -107,20 +107,35 @@ pub struct ServerArgs {
 }
 
 impl ServerArgs {
-    /// Returns a ServerArgs struct that can be used for testing. The temporary directory
-    /// will be passed to the underlying game content, but is not inherently used unless either
-    /// a disk-backed database is initialized with it, or any game content accesses files based on
-    /// GameState.args.data_dir.
-    pub fn with_tempdir() -> ServerArgs {
+    pub fn tempdir() -> (ServerArgs, PathBuf) {
+        let data_dir =
+            std::env::temp_dir().join(format!("perovskite-{}", rand::thread_rng().next_u64()));
+        (
+            ServerArgs {
+                data_dir: data_dir.clone(),
+                bind_addr: None,
+                port: 0,
+                trace_rate_denominator: usize::MAX,
+                rocksdb_num_fds: 512,
+                rocksdb_point_lookup_cache_mib: 128,
+                num_map_prefetchers: 8,
+                enable_debug_interface: true,
+                insecure_no_auth: false,
+            },
+            data_dir,
+        )
+    }
+
+    pub fn singleplayer(dir: &Path) -> ServerArgs {
         ServerArgs {
-            data_dir: temp_dir().join("perovskite_inmem_dummy"),
+            data_dir: dir.to_path_buf(),
             bind_addr: None,
             port: 0,
-            trace_rate_denominator: 1024,
-            rocksdb_point_lookup_cache_mib: 32,
-            rocksdb_num_fds: 32,
+            trace_rate_denominator: usize::MAX,
+            rocksdb_num_fds: 512,
+            rocksdb_point_lookup_cache_mib: 128,
             num_map_prefetchers: 8,
-            enable_debug_interface: false,
+            enable_debug_interface: true,
             insecure_no_auth: false,
         }
     }
@@ -356,10 +371,10 @@ pub fn testonly_in_memory_with_db(db: Arc<dyn GameDatabase>) -> Result<Server> {
 
     let game_behaviors = GameBehaviors::dummy_game_behaviors();
 
-    let args = ServerArgs::with_tempdir();
+    let args = ServerArgs::tempdir();
 
     let gs = GameState::new(
-        args,
+        args.0,
         db,
         blocks,
         entities,
@@ -762,25 +777,6 @@ impl ServerBuilder {
             }
         }
     }
-}
-
-pub fn tempdir_args() -> (ServerArgs, PathBuf) {
-    let data_dir =
-        std::env::temp_dir().join(format!("perovskite-{}", rand::thread_rng().next_u64()));
-    (
-        ServerArgs {
-            data_dir: data_dir.clone(),
-            bind_addr: None,
-            port: 0,
-            trace_rate_denominator: usize::MAX,
-            rocksdb_num_fds: 512,
-            rocksdb_point_lookup_cache_mib: 128,
-            num_map_prefetchers: 8,
-            enable_debug_interface: true,
-            insecure_no_auth: false,
-        },
-        data_dir,
-    )
 }
 
 pub enum LoadedTlsConfig {

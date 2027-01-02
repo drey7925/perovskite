@@ -1,10 +1,11 @@
 use std::cmp::Ordering;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::{ops::Deref, sync::Arc};
 
 use crate::client_state::input::{BoundAction, Keybind, KeybindSettings};
-use crate::client_state::settings::Supersampling;
+use crate::client_state::settings::{SingleplayerEntry, Supersampling};
 use crate::loading_diagram::{draw_loading_screen, LoadingProgress};
 use crate::net_client::{
     AuthData, ConnectionRequest, ConnectionTarget, MAX_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION,
@@ -21,7 +22,13 @@ use crate::{
 use anyhow::Context;
 use arc_swap::ArcSwap;
 use directories::ProjectDirs;
-use egui::{CollapsingHeader, Color32, FontId, InnerResponse, Key, Layout, RichText, TextEdit, Ui};
+use egui::{
+    Align, CollapsingHeader, Color32, FontId, ImageSource, InnerResponse, Key, Layout, RichText,
+    Sense, TextEdit, TextureOptions, Ui,
+};
+use egui_extras::{Column, TableBody};
+use egui_selectable_table::{ColumnOperations, ColumnOrdering, SelectableTable};
+use jiff::tz::TimeZone;
 use perovskite_game_api::default_game::game_settings::DefaultGameSettings;
 use rustc_hash::FxHashMap;
 use tokio::sync::{oneshot, watch};
@@ -45,12 +52,15 @@ pub(crate) struct MainMenuState {
     register_user_field: String,
     register_pass_field: String,
     confirm_pass_field: String,
-    previous_servers: Vec<String>,
     settings: Arc<ArcSwap<GameSettings>>,
     settings_menu_state: Option<SettingsMenuState>,
+    singleplayer_wizard: Option<NewSingleplayerPopupState>,
+    singleplayer_table: SelectableTable<SingleplayerEntry, SingleplayerCol, ()>,
     active_tab: MenuTab,
     active_popup: Popup,
 }
+
+static TZ: LazyLock<TimeZone> = LazyLock::new(|| TimeZone::system());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MenuTab {
@@ -80,6 +90,7 @@ enum Popup {
     SettingsNotSaved(MenuTab),
     SettingsParseError,
     Register,
+    SingleplayerWizard,
 }
 
 impl MainMenuState {
@@ -92,6 +103,14 @@ impl MainMenuState {
             Popup::None
         };
 
+        let mut singleplayer_table =
+            SelectableTable::new(vec![SingleplayerCol::Name, SingleplayerCol::LastPlayed])
+                .auto_reload(1)
+                .select_full_row();
+        for world in &settings_guard.singleplayer_worlds {
+            singleplayer_table.add_modify_row(|_rows| Some(world.clone()));
+        }
+
         MainMenuState {
             host_field: settings_guard.last_hostname.clone(),
             user_field: settings_guard.last_username.clone(),
@@ -100,11 +119,12 @@ impl MainMenuState {
             register_user_field: "".to_string(),
             register_pass_field: "".to_string(),
             confirm_pass_field: "".to_string(),
-            previous_servers: settings_guard.previous_servers.clone(),
             settings,
             settings_menu_state: None,
             active_tab: MenuTab::Multiplayer,
             active_popup,
+            singleplayer_wizard: None,
+            singleplayer_table,
         }
     }
 
@@ -161,11 +181,14 @@ impl MainMenuState {
                 }
 
                 if self.active_tab != MenuTab::Settings
-                    && !matches!(self.active_popup, Popup::SettingsNotSaved(_))
-                    && self.settings_menu_state.as_ref().is_some_and(|x| x.has_unsaved_changes())
                 {
-                    self.active_popup = Popup::SettingsNotSaved(self.active_tab);
-                    self.active_tab = MenuTab::Settings;
+                    if !matches!(self.active_popup, Popup::SettingsNotSaved(_))
+                    && self.settings_menu_state.as_ref().map_or(false, |x| x.has_unsaved_changes()) {
+                        self.active_popup = Popup::SettingsNotSaved(self.active_tab);
+                        self.active_tab = MenuTab::Settings;
+                    } else {
+                        self.settings_menu_state = None;
+                    }
                 }
 
                 match self.active_tab {
@@ -257,6 +280,48 @@ impl MainMenuState {
             }
             Popup::Register => {
                 self.render_register_popup(egui_ctx, game_state, &mut connection_request);
+            }
+            Popup::SingleplayerWizard => {
+                let state = self.singleplayer_wizard.get_or_insert_with(|| {
+                    NewSingleplayerPopupState::new(
+                        self.settings.load().singleplayer_worlds_dir.clone(),
+                    )
+                });
+                state.draw(egui_ctx);
+                if let ControlFlow::Break(result) = &state.completion {
+                    self.settings.rcu(|x| {
+                        let mut new = (**x).clone();
+
+                        if let Some(result) = result {
+                            log::info!("New singleplayer world created at {}", result.display());
+                            let ts = jiff::Timestamp::now();
+                            let new_entry = SingleplayerEntry {
+                                name: result
+                                    .file_name()
+                                    .map(|x| x.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| result.to_string_lossy().to_string()),
+                                last_played: Some(ts),
+                                path: result.to_path_buf(),
+                            };
+                            new.singleplayer_worlds.push(new_entry);
+                        } else {
+                            log::warn!("No new singleplayer world created.");
+                        }
+                        new
+                    });
+                    let new_settings = self.settings.load();
+                    if let Err(e) = new_settings.save_to_disk() {
+                        log::error!("Failure saving settings: {}", e);
+                    }
+                    self.active_popup = Popup::None;
+                    self.singleplayer_wizard = None;
+                    self.singleplayer_table.clear_all_rows();
+                    for world in &new_settings.singleplayer_worlds {
+                        self.singleplayer_table
+                            .add_modify_row(|_rows| Some(world.clone()));
+                    }
+                    self.singleplayer_table.recreate_rows();
+                }
             }
         };
 
@@ -367,18 +432,15 @@ impl MainMenuState {
             if ui.add_enabled(enable_button, register_button).clicked() {
                 self.active_popup = Popup::None;
 
-                    self.settings.rcu(|x| {
-                        let old = x.clone();
-                        let mut new = GameSettings {
-                            last_hostname: self.register_host_field.trim().to_string(),
-                            last_username: self.register_user_field.trim().to_string(),
-                            ..old.deref().clone()
-                        };
+                   self.settings.rcu(|x| {
+                        let mut new = (**x).clone();
+                        new.last_hostname = self.register_host_field.trim().to_string();
+                        new.last_username = self.register_user_field.trim().to_string();
                         new.push_hostname(self.register_host_field.trim().to_string());
                         new
                     });
-                    self.previous_servers = self.settings.load().previous_servers.clone();
-                    if let Err(e) = self.settings.load().save_to_disk() {
+                    let new_settings = self.settings.load();
+                    if let Err(e) = new_settings.save_to_disk() {
                         log::error!("Failure saving settings: {}", e);
                     }
                     let (state, settings) = make_connection_request(
@@ -435,7 +497,8 @@ impl MainMenuState {
                 .show_ui(ui, |ui| {
                     let mut fake_selectable = self.host_field.clone();
                     ui.selectable_value(&mut fake_selectable, "select".to_string(), "Select...");
-                    for server in self.previous_servers.iter().rev() {
+                    let settings = self.settings.load();
+                    for server in settings.previous_servers.iter().rev() {
                         ui.selectable_value(&mut self.host_field, server.clone(), server);
                     }
                 });
@@ -469,7 +532,6 @@ impl MainMenuState {
                     new.push_hostname(self.host_field.trim().to_string());
                     new
                 });
-                self.previous_servers = self.settings.load().previous_servers.clone();
                 if let Err(e) = self.settings.load().save_to_disk() {
                     log::error!("Failure saving settings: {}", e);
                 }
@@ -503,18 +565,87 @@ impl MainMenuState {
         ui: &mut Ui,
         game_state: &mut GameLifecycle,
     ) -> Option<ConnectionRequest> {
-        let testonly_singleplayer_button =
-            egui::Button::new("Singleplayer [test, WILL LOSE DATA ONCE CLOSED]");
-        let connect_enabled = matches!(game_state, GameLifecycle::MainMenu);
-        let button_response = ui.add_enabled(connect_enabled, testonly_singleplayer_button);
-        if button_response.clicked()
-            || (connect_enabled && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-        {
+        let selected = self.singleplayer_table.get_selected_rows();
+        let selected = if selected.len() == 1 {
+            Some(selected[0].row_data.clone())
+        } else {
+            None
+        };
+
+        let mut request = None;
+
+        ui.horizontal(|ui| {
+            if ui.button("New").clicked() {
+                self.active_popup = Popup::SingleplayerWizard;
+            }
+            match &selected {
+                Some(selected) => {
+                    if ui.button("Open").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        request = Some(selected.clone());
+                    }
+                }
+                None => {
+                    ui.add_enabled(false, egui::Button::new("Open"));
+                }
+            }
+        });
+
+        let _ = ui.memory_mut(|mem| {
+            mem.data
+                .remove_temp::<SingleplayerEntry>(sp_double_clicked_row_id())
+        });
+
+        self.singleplayer_table.show_ui(ui, |table| {
+            table
+                .drag_to_scroll(false)
+                .striped(true)
+                .resizable(false)
+                .cell_layout(Layout::left_to_right(Align::Center))
+                .auto_shrink([false, false])
+                .id_salt("singleplayer_table")
+                .column(Column::remainder())
+                .column(Column::initial(160.0))
+        });
+
+        if let Some(double_click) = ui.memory_mut(|mem| {
+            mem.data
+                .get_temp::<SingleplayerEntry>(sp_double_clicked_row_id())
+        }) {
+            request = Some(double_click.clone());
+        }
+
+        if let Some(request) = request {
+            let new_settings = self.settings.rcu(|x| {
+                let mut new = (**x).clone();
+                let time = jiff::Timestamp::now();
+                if let Ok(request_path) = std::path::absolute(&request.path) {
+                    for entry in new.singleplayer_worlds.iter_mut() {
+                        if let Ok(entry_path) = std::path::absolute(&entry.path) {
+                            if entry_path == request_path {
+                                entry.last_played = Some(time);
+                            }
+                        }
+                    }
+                }
+                new
+            });
+            if let Err(e) = new_settings.save_to_disk() {
+                log::error!("Failure saving settings: {}", e);
+            }
+            self.singleplayer_table.clear_all_rows();
+            for world in &new_settings.singleplayer_worlds {
+                self.singleplayer_table
+                    .add_modify_row(|_rows| Some(world.clone()));
+            }
+            self.singleplayer_table.recreate_rows();
+
             let (state, settings) = make_connection_request(
                 ConnectionTarget::SingleplayerInProcess {
-                        // more fields to come...
-                        },
+                    dir: request.path.clone(),
+                },
                 AuthData::InsecureNoAuth {
+                    // todo: plumb superuser permissions to the singleplayer user.
                     user: "singleplayer".to_string(),
                 },
             );
@@ -893,16 +1024,20 @@ impl SettingsMenuState {
 fn save_settings(
     vk_ctx: Option<&VulkanContext>,
     dst: &ArcSwap<GameSettings>,
-    prospective_settings: &mut GameSettings,
+    new: &GameSettings,
 ) -> bool {
-    prospective_settings.generation += 1;
-    dst.store(Arc::new(prospective_settings.clone()));
-    if let Err(e) = prospective_settings.save_to_disk() {
+    let new = dst.rcu(|x| {
+        let mut new = new.clone();
+        new.previous_servers = x.previous_servers.clone();
+        new.singleplayer_worlds = x.singleplayer_worlds.clone();
+        new.generation += 1;
+        new
+    });
+    if let Err(e) = new.save_to_disk() {
         log::error!("Failure saving settings: {}", e);
     }
     if let Some(vk_ctx) = vk_ctx {
-        prospective_settings.render.build_global_config(vk_ctx)
-            != dst.load().render.build_global_config(vk_ctx)
+        new.render.build_global_config(vk_ctx) != dst.load().render.build_global_config(vk_ctx)
     } else {
         false
     }
@@ -1466,4 +1601,442 @@ fn draw_audio_settings(ui: &mut Ui, old: &GameSettings, new: &mut GameSettings) 
         });
 }
 
+enum NewSingleplayerWizardStep {
+    Initial,
+    PerGameSettings,
+    PathSelection,
+    Confirmation,
+    Error(String),
+}
+
+enum NameError {
+    Empty,
+    AlreadyExists,
+    InvalidCharacter,
+}
+
+static WORLD_IMAGE: ImageSource = egui::include_image!("icons/world.png");
+const SINGLEPLAYER_WIZARD_HEADING: &str = "New Singleplayer Game";
+struct NewSingleplayerPopupState {
+    world_name: String,
+    singleplayer_directory: PathBuf,
+    prospective_settings: DefaultGameSettings,
+    step: NewSingleplayerWizardStep,
+    completion: ControlFlow<Option<PathBuf>>,
+    name_error: Option<NameError>,
+}
+impl NewSingleplayerPopupState {
+    fn new(singleplayer_directory: PathBuf) -> NewSingleplayerPopupState {
+        NewSingleplayerPopupState {
+            world_name: String::new(),
+            singleplayer_directory,
+            prospective_settings: DefaultGameSettings::default(),
+            step: NewSingleplayerWizardStep::Initial,
+            completion: ControlFlow::Continue(()),
+            name_error: None,
+        }
+    }
+
+    fn can_go_back(&self) -> bool {
+        match self.step {
+            NewSingleplayerWizardStep::Initial => false,
+            NewSingleplayerWizardStep::PerGameSettings => true,
+            NewSingleplayerWizardStep::PathSelection => true,
+            NewSingleplayerWizardStep::Confirmation => true,
+            NewSingleplayerWizardStep::Error(_) => false,
+        }
+    }
+
+    fn can_go_forward(&self) -> bool {
+        match self.step {
+            NewSingleplayerWizardStep::Initial => true,
+            NewSingleplayerWizardStep::PerGameSettings => true,
+            NewSingleplayerWizardStep::PathSelection => self.name_error.is_none(),
+            NewSingleplayerWizardStep::Confirmation => true,
+            // going forward dismisses the error.
+            NewSingleplayerWizardStep::Error(_) => true,
+        }
+    }
+
+    fn forward_button_text(&self) -> &'static str {
+        match self.step {
+            NewSingleplayerWizardStep::Confirmation => "Finish",
+            _ => "Next >",
+        }
+    }
+
+    fn go_forward(&mut self) {
+        self.step = match &self.step {
+            NewSingleplayerWizardStep::Initial => NewSingleplayerWizardStep::PerGameSettings,
+            NewSingleplayerWizardStep::PerGameSettings => NewSingleplayerWizardStep::PathSelection,
+            NewSingleplayerWizardStep::PathSelection => NewSingleplayerWizardStep::Confirmation,
+            NewSingleplayerWizardStep::Confirmation => match self.commit() {
+                Ok(path) => {
+                    self.completion = ControlFlow::Break(Some(path));
+                    NewSingleplayerWizardStep::Confirmation
+                }
+                Err(err) => NewSingleplayerWizardStep::Error(err),
+            },
+            NewSingleplayerWizardStep::Error(_) => {
+                // user clicked button to acknowledge the error.
+                self.completion = ControlFlow::Break(None);
+                NewSingleplayerWizardStep::Confirmation
+            }
+        };
+    }
+
+    fn go_back(&mut self) {
+        self.step = match &self.step {
+            NewSingleplayerWizardStep::Initial => unreachable!(),
+            NewSingleplayerWizardStep::PerGameSettings => NewSingleplayerWizardStep::Initial,
+            NewSingleplayerWizardStep::PathSelection => NewSingleplayerWizardStep::PerGameSettings,
+            NewSingleplayerWizardStep::Confirmation => NewSingleplayerWizardStep::PathSelection,
+            NewSingleplayerWizardStep::Error(_) => unreachable!(),
+        };
+    }
+
+    fn draw(&mut self, ctx: &egui::Context) {
+        egui::Window::new("New Game Wizard")
+            .collapsible(false)
+            .fixed_size((720.0, 480.0))
+            .show(ctx, |ui| {
+                egui::TopBottomPanel::bottom("new_sp_forward_back").show_inside(ui, |ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Cancel").clicked() {
+                            self.completion = ControlFlow::Break(None);
+                        }
+                        if ui
+                            .add_enabled(
+                                self.can_go_forward(),
+                                egui::Button::new(self.forward_button_text()),
+                            )
+                            .clicked()
+                        {
+                            self.go_forward();
+                        }
+                        if ui
+                            .add_enabled(self.can_go_back(), egui::Button::new("< Back"))
+                            .clicked()
+                        {
+                            self.go_back();
+                        }
+                    });
+                });
+
+                // Nostalgia note: resembles the InstallShield layout with the clip-art in the left panel.
+                let left_panel_frame = egui::containers::Frame {
+                    inner_margin: egui::Margin::ZERO,
+                    outer_margin: egui::Margin::ZERO,
+                    corner_radius: egui::CornerRadius::ZERO,
+                    shadow: egui::Shadow::NONE,
+                    fill: Color32::from_rgb(15, 10, 44),
+                    stroke: egui::Stroke::new(1.0_f32, egui::Color32::BLACK),
+                };
+
+                egui::panel::SidePanel::left("new_sp_left_panel")
+                    .frame(left_panel_frame)
+                    .resizable(false)
+                    .exact_width(128.0)
+                    .show_inside(ui, |ui| {
+                        ui.style_mut().spacing.window_margin = egui::Margin::ZERO;
+                        ui.style_mut().visuals.panel_fill = Color32::from_rgb(15, 10, 44);
+                        ui.style_mut().visuals.window_fill = Color32::from_rgb(15, 10, 44);
+                        let image = egui::include_image!("icons/logo_colorized.png");
+                        ui.vertical(|ui| {
+                            ui.add(
+                                egui::Image::new(image)
+                                    .fit_to_exact_size(egui::vec2(128.0, 128.0))
+                                    .texture_options(TextureOptions::NEAREST),
+                            );
+                        });
+                    });
+
+                egui::CentralPanel::default().show_inside(ui, |ui| match &self.step {
+                    NewSingleplayerWizardStep::Initial => {
+                        self.draw_initial_page(ui);
+                    }
+                    NewSingleplayerWizardStep::PathSelection => {
+                        self.draw_path_selection_page(ui);
+                    }
+                    NewSingleplayerWizardStep::PerGameSettings => {
+                        self.draw_per_game_settings_page(ui);
+                    }
+                    NewSingleplayerWizardStep::Confirmation => {
+                        self.draw_confirmation_page(ui);
+                    }
+                    NewSingleplayerWizardStep::Error(err) => {
+                        // Messed up ahead of time, the clean thing doesn't borrow-check properly.
+                        self.draw_error_page(ui, err.to_string().as_str());
+                    }
+                });
+            });
+    }
+
+    fn draw_initial_page(&mut self, ui: &mut egui::Ui) {
+        // Nostalgia note: typical long-form phrasing for a 2000s era installer wizard.
+        ui.heading(SINGLEPLAYER_WIZARD_HEADING);
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                egui::vec2(64.0, 64.0),
+                egui::Image::new(WORLD_IMAGE.clone())
+                    .texture_options(TextureOptions::NEAREST),
+            );
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Welcome to the new game wizard").strong());
+                ui.label("The new game wizard will guide you through the process of creating a new game. To continue, click Next.");
+            });
+        });
+    }
+
+    fn draw_confirmation_page(&mut self, ui: &mut egui::Ui) {
+        // Nostalgia note: typical long-form phrasing for a 2000s era installer wizard.
+        ui.heading("New Singleplayer Game");
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                egui::vec2(64.0, 64.0),
+                egui::Image::new(egui::include_image!("icons/folder_success.png"))
+                    .texture_options(TextureOptions::NEAREST),
+            );
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Ready to create.").strong());
+                ui.label("The new game wizard has collected all the information it needs to create your game world.");
+                ui.label("Click Finish to create the game world.");
+            });
+        });
+    }
+
+    fn draw_error_page(&mut self, ui: &mut egui::Ui, mut error_details: &str) {
+        // Nostalgia note: typical long-form phrasing for a 2000s era installer wizard.
+        ui.heading("New Singleplayer Game");
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                egui::vec2(64.0, 64.0),
+                egui::Image::new(egui::include_image!("icons/folder_error.png"))
+                    .texture_options(TextureOptions::NEAREST),
+            );
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Unable to create game world.").strong());
+                ui.label("The new game wizard was interrupted or encountered an error before creating the game world.");
+                ui.label("Error details: ");
+                // this is a really weird type, but we want to pass a &mut impl TextBuffer, and &str implements it.
+                // really this is a mut reference to an immutable string slice reference.
+                ui.text_edit_multiline(&mut error_details);
+                ui.label("Click Finish to close the wizard.");
+            });
+        });
+    }
+
+    fn draw_path_selection_page(&mut self, ui: &mut egui::Ui) {
+        ui.heading("New Singleplayer Game");
+        ui.horizontal(|ui| {
+            let image = egui::include_image!("icons/folder.png");
+            ui.add_sized(
+                egui::vec2(64.0, 64.0),
+                egui::Image::new(image).texture_options(TextureOptions::NEAREST),
+            );
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Pick a name for the new game world.").strong());
+                ui.label("The name can contain letters, numbers, hyphens, and underscores.");
+
+                ui.horizontal(|ui| {
+                    ui.label("World name:");
+                    if ui.text_edit_singleline(&mut self.world_name).changed() {
+                        if self.world_name.is_empty() {
+                            self.name_error = Some(NameError::Empty);
+                        } else if !self
+                            .world_name
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+                        {
+                            self.name_error = Some(NameError::InvalidCharacter);
+                        } else if self.singleplayer_directory.join(&self.world_name).exists() {
+                            self.name_error = Some(NameError::AlreadyExists);
+                        } else {
+                            self.name_error = None;
+                        }
+                    };
+                }); // </horizontal>
+                if let Some(name_error) = &self.name_error {
+                    ui.label(match name_error {
+                        NameError::Empty => "World name cannot be empty.",
+                        NameError::InvalidCharacter => "World name contains invalid characters.",
+                        NameError::AlreadyExists => "World name already exists.",
+                    });
+                }
+            });
+        });
+    }
+    fn draw_per_game_settings_page(&mut self, ui: &mut egui::Ui) {
+        ui.heading("New Singleplayer Game");
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                egui::vec2(64.0, 64.0),
+                egui::Image::new(WORLD_IMAGE.clone()).texture_options(TextureOptions::NEAREST),
+            );
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Choose your game world's settings.").strong());
+                ui.label("As the game gains new features, you will see them in this menu.");
+
+                use egui_extras::TableBuilder;
+
+                let row = |body: &mut TableBody,
+                           field: &mut bool,
+                           name: &'static str,
+                           desc: &'static str| {
+                    body.row(20.0, |mut row| {
+                        row.col(|ui: &mut Ui| {
+                            ui.checkbox(field, "");
+                        });
+                        row.col(|ui| {
+                            ui.label(name);
+                        });
+                        row.col(|ui| {
+                            ui.label(desc);
+                        });
+                    });
+                };
+
+                TableBuilder::new(ui)
+                    .column(Column::auto().resizable(false))
+                    .column(Column::exact(128.0))
+                    .column(Column::remainder())
+                    .header(20.0, |mut row| {
+                        row.col(|_ui| {});
+                        row.col(|ui| {
+                            ui.strong("Name");
+                        });
+                        row.col(|ui| {
+                            ui.strong("Description");
+                        });
+                    })
+                    .body(|mut body| {
+                        row(
+                            &mut body,
+                            &mut self.prospective_settings.use_ai_mapgen,
+                            "AI Mapgen",
+                            "A more advanced but AI-developed map generator.",
+                        );
+                        row(
+                            &mut body,
+                            &mut self.prospective_settings.creative_mode,
+                            "Creative mode",
+                            "Recommended for now (non-creative is missing too many crafting recipes)"
+                        );
+                    });
+            });
+        });
+    }
+
+    fn commit(&mut self) -> Result<PathBuf, String> {
+        let path = self.singleplayer_directory.join(&self.world_name);
+        if path.exists() {
+            return Err(format!(
+                "A world named '{}' already exists.",
+                self.world_name
+            ));
+        }
+        if !self.singleplayer_directory.exists() {
+            std::fs::create_dir_all(&self.singleplayer_directory).map_err(|e| e.to_string())?;
+        }
+        std::fs::create_dir(&path).map_err(|e| e.to_string())?;
+
+        let file_contents =
+            ron::ser::to_string_pretty(&self.prospective_settings, Default::default())
+                .map_err(|e| e.to_string())?;
+        let config_path =
+            path.join(perovskite_game_api::default_game::game_settings::SETTINGS_FILENAME);
+        std::fs::write(&config_path, file_contents).map_err(|e| e.to_string())?;
+
+        Ok(path)
+    }
+}
+
 const BUILD_INFO: &'static str = include_str!(concat!(env!("OUT_DIR"), "/build_info.txt"));
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+enum SingleplayerCol {
+    #[default]
+    Name,
+    LastPlayed,
+}
+
+impl ColumnOrdering<SingleplayerEntry> for SingleplayerCol {
+    fn order_by(&self, row_1: &SingleplayerEntry, row_2: &SingleplayerEntry) -> Ordering {
+        match self {
+            SingleplayerCol::Name => row_1.name.cmp(&row_2.name),
+            SingleplayerCol::LastPlayed => row_1
+                .last_played
+                .partial_cmp(&row_2.last_played)
+                .unwrap_or(Ordering::Equal),
+        }
+    }
+}
+
+fn sp_double_clicked_row_id() -> egui::Id {
+    egui::Id::new("sp_double_clicked_row")
+}
+
+impl ColumnOperations<SingleplayerEntry, SingleplayerCol, ()> for SingleplayerCol {
+    fn create_header(
+        &self,
+        ui: &mut Ui,
+        sort_order: Option<egui_selectable_table::SortOrder>,
+        _table: &mut egui_selectable_table::SelectableTable<SingleplayerEntry, SingleplayerCol, ()>,
+    ) -> Option<egui::Response> {
+        let text = match self {
+            SingleplayerCol::Name => "Name",
+            SingleplayerCol::LastPlayed => "Last Played",
+        };
+        let arrow = match sort_order {
+            Some(egui_selectable_table::SortOrder::Ascending) => "↑",
+            Some(egui_selectable_table::SortOrder::Descending) => "↓",
+            None => "",
+        };
+        let resp = ui.add_sized(
+            ui.available_size(),
+            egui::Label::new(format!("{}{}", text, arrow))
+                .selectable(false)
+                .sense(Sense::click()),
+        );
+        Some(resp)
+    }
+
+    fn create_table_row(
+        &self,
+        ui: &mut Ui,
+        row: &egui_selectable_table::SelectableRow<SingleplayerEntry, SingleplayerCol>,
+        _column_selected: bool,
+        table: &mut egui_selectable_table::SelectableTable<SingleplayerEntry, SingleplayerCol, ()>,
+    ) -> egui::Response {
+        let text = self.column_text(&row.row_data);
+        let rt = if !row.selected_columns.is_empty() {
+            RichText::new(text).strong()
+        } else {
+            RichText::new(text)
+        };
+        let response = ui.add_sized(
+            ui.available_size(),
+            egui::Label::new(rt).selectable(false).sense(Sense::click()),
+        );
+
+        if response.clicked() {
+            table.unselect_all();
+            table.mark_row_as_selected(row.id, None);
+        }
+        if response.double_clicked() {
+            ui.memory_mut(|mem| {
+                mem.data
+                    .insert_temp(sp_double_clicked_row_id(), row.row_data.clone())
+            })
+        }
+        response
+    }
+
+    fn column_text(&self, row: &SingleplayerEntry) -> String {
+        match self {
+            SingleplayerCol::Name => row.name.clone(),
+            SingleplayerCol::LastPlayed => row.last_played.map_or("Never".to_string(), |t| {
+                t.to_zoned_datetime(TZ.clone()).to_string()
+            }),
+        }
+    }
+}

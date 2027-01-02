@@ -1,3 +1,5 @@
+use std::panic::catch_unwind;
+
 // Copyright 2023 drey7925
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -28,5 +30,25 @@ static GLOBAL: tracy_client::ProfiledAllocator<MiMalloc> =
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    client_main::run_client().unwrap();
+    match catch_unwind(|| client_main::run_client()) {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_buttons(rfd::MessageButtons::Ok)
+                .set_title("Perovskite Client: Error")
+                .set_description(format!("The client has crashed. Details: {:?}", e))
+                .show();
+            std::process::exit(1);
+        }
+        Err(e) => {
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_buttons(rfd::MessageButtons::Ok)
+                .set_title("Perovskite Client: Critical Error")
+                .set_description("The client has panicked. Please check the console for details.")
+                .show();
+            std::panic::resume_unwind(e);
+        }
+    };
 }

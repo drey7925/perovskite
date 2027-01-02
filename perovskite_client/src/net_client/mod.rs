@@ -14,6 +14,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+use std::path::PathBuf;
 use std::{sync::Arc, time::Duration};
 
 use self::client_workers::*;
@@ -68,12 +69,8 @@ pub(crate) const MIN_PROTOCOL_VERSION: u32 = 11;
 pub(crate) const MAX_PROTOCOL_VERSION: u32 = 11;
 
 pub(crate) enum ConnectionTarget {
-    Grpc {
-        host: String,
-    },
-    SingleplayerInProcess {
-        // more fields to come...
-    },
+    Grpc { host: String },
+    SingleplayerInProcess { dir: PathBuf },
 }
 impl ConnectionTarget {
     pub(crate) fn short_target_str(&self) -> &str {
@@ -166,33 +163,27 @@ pub(crate) async fn connect_with_progress(
         p.set_status(format!("Connecting to {}", addr_for_status));
     });
     let connect_outcome = cancel
-    .clone()
+        .clone()
         .run_until_cancelled(async move {
             match target {
                 ConnectionTarget::Grpc { host } => {
                     let stub = make_grpc_stub(host, &mut progress).await?;
-                    connect_to_game(stub, auth_data, settings, ctx, &mut progress, cancel, true).await
+                    connect_to_game(stub, auth_data, settings, ctx, &mut progress, cancel, true)
+                        .await
                 }
-                ConnectionTarget::SingleplayerInProcess {} => {
-                    /* still remaining:
-                    
-                    - Shutdown safety. rn we get panics because of overlapping runtimes, being in an async
-                        context when dropping the server, etc. Either put it on its own thread, or have a way to start
-                        a game-state using the existing parent runtime. Better yet, maybe server can stop owning its
-                        own runtime, and have the caller bring a runtime in all cases (or the test helpers can bring
-                        a runtime, #[tokio::test(flavor = "multi_thread")], etc)
-                    - this singleplayer world is just in-memory, not configured, etc. We want an actual world selectorm
-                        some config seeded into its settings file, etc.
-                     */
-                    log::info!("todo this is hacky, player needs to configure the game and it needs to be persistent");
-                    let (gs, _path) = tokio::task::block_in_place(|| -> anyhow::Result<_> {
-                        let (mut game, path) = GameBuilder::testonly_in_memory(None)?;
+                ConnectionTarget::SingleplayerInProcess { dir } => {
+                    let gs = tokio::task::block_in_place(|| {
+                        let args =
+                            perovskite_game_api::server_exports::ServerArgs::singleplayer(&dir);
+
+                        let mut game = GameBuilder::from_args(&args)?;
                         perovskite_game_api::configure_default_game(&mut game)?;
-                        let gs = game.into_game_state()?;
-                        Ok((gs, path))
+                        game.into_game_state()
                     })?;
 
-                    let stub = gs.clone().make_stubs(AuthMode::InsecureAllowUnauthenticated);
+                    let stub = gs
+                        .clone()
+                        .make_stubs(AuthMode::InsecureAllowUnauthenticated);
                     let cancel_clone = cancel.clone();
                     tokio::task::spawn(async move {
                         cancel_clone.cancelled().await;
@@ -206,7 +197,8 @@ pub(crate) async fn connect_with_progress(
                     });
                     // Singleplayer: we're loading media from our own process, presumably in our own executable's
                     // pages; I do not have the hubris to think I can beat the OS page cache.
-                    connect_to_game(stub, auth_data, settings, ctx, &mut progress, cancel, false).await
+                    connect_to_game(stub, auth_data, settings, ctx, &mut progress, cancel, false)
+                        .await
                 }
             }
         })

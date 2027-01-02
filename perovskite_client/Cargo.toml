@@ -109,6 +109,8 @@ windows-sys = ">=0.59"
 derivative = "2.2.0"
 open = "5.4.5"
 rfd = "0.18.0"
+jiff = { version = "1.2.0", features = ["serde"] }
+egui-selectable-table = "0.2.1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = ">=0.59", features = ["Win32_System_Threading"] }
@@ -132,6 +134,7 @@ static-mvk-prebuilt = ["static-mvk", "ash-molten/pre-built"]
 singleplayer-builtin-game = [
     "perovskite_game_api",
     "perovskite_game_api/singleplayer-shared-buffers",
+    "perovskite_game_api/server",
 ]
 
 [dev-dependencies]

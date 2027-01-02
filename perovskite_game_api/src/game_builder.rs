@@ -34,6 +34,8 @@ use perovskite_core::{
         render::{TextureReference, TextureTransform},
     },
 };
+#[cfg(any(feature = "unstable_api", feature = "server"))]
+use perovskite_server::server::ServerArgs;
 use perovskite_server::{
     database::InMemGameDatabase,
     game_state::{
@@ -43,7 +45,7 @@ use perovskite_server::{
         items::Item,
         GameState, GameStreamInterceptors,
     },
-    server::{tempdir_args, Server, ServerBuilder},
+    server::{Server, ServerBuilder},
 };
 
 use anyhow::{Context, Result};
@@ -381,7 +383,7 @@ impl GameBuilder {
     }
 
     pub fn testonly_in_memory(port: Option<u16>) -> Result<(GameBuilder, PathBuf)> {
-        let (mut args, data_dir) = tempdir_args();
+        let (mut args, data_dir) = ServerArgs::tempdir();
         if let Some(p) = port {
             // Testonly servers are often not hardened against untrusted users.
             args.bind_addr = Some(Ipv4Addr::LOCALHOST.into());
@@ -394,7 +396,7 @@ impl GameBuilder {
     }
 
     /// Creates a new game builder with custom server configuration
-    #[cfg(feature = "unstable_api")]
+    #[cfg(any(feature = "unstable_api", feature = "server"))]
     pub fn from_args(args: &ServerArgs) -> Result<GameBuilder> {
         Self::from_serverbuilder(ServerBuilder::from_args(args)?)
     }

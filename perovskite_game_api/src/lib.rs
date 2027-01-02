@@ -152,6 +152,7 @@ pub mod test_support;
 
 pub mod server_exports {
     pub use perovskite_server::network_server::AuthMode;
+    pub use perovskite_server::server::ServerArgs;
 }
 
 #[cfg(test)]

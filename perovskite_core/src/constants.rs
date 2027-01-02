@@ -330,3 +330,9 @@ pub mod block_defs {
         };
     }
 }
+
+/// The username used when creating a world for singleplayer play.
+///
+/// This should NOT be used as a security boundary, because someone can
+/// interactively register with this username on a server.
+pub const SINGLEPLAYER_USERNAME: &str = "singleplayer";

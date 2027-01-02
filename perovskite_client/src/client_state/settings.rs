@@ -234,6 +234,24 @@ impl Default for DebugSettings {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(default)]
+pub(crate) struct SingleplayerEntry {
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
+    pub(crate) last_played: Option<jiff::Timestamp>,
+}
+
+impl Default for SingleplayerEntry {
+    fn default() -> Self {
+        Self {
+            name: String::from(""),
+            path: PathBuf::from(""),
+            last_played: None,
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug, Default, Derivative)]
 #[serde(default)]
 #[derivative(PartialEq)]
@@ -244,7 +262,9 @@ pub(crate) struct GameSettings {
     pub(crate) audio: AudioSettings,
     pub(crate) last_hostname: String,
     pub(crate) last_username: String,
+
     pub(crate) previous_servers: Vec<String>,
+
     pub(crate) debug: DebugSettings,
     // If set, the settings couldn't be parsed and shouldn't be saved
     #[serde(skip)]
@@ -261,6 +281,8 @@ pub(crate) struct GameSettings {
 
     pub(crate) cache_dir: PathBuf,
     pub(crate) singleplayer_worlds_dir: PathBuf,
+
+    pub(crate) singleplayer_worlds: Vec<SingleplayerEntry>,
 }
 impl GameSettings {
     pub(crate) fn save_to_disk(&self) -> Result<()> {
@@ -274,7 +296,7 @@ impl GameSettings {
             create_dir_all(config_dir)?;
         }
         let config_file = config_dir.join(SETTINGS_RON_FILE);
-        let config = ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default()).unwrap();
+        let config = ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default())?;
         std::fs::write(&config_file, config)?;
         log::info!("Saved settings to {}", clean_path(&config_file));
         Ok(())
