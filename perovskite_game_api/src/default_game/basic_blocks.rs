@@ -720,21 +720,22 @@ fn register_core_blocks(game_builder: &mut GameBuilder) -> Result<()> {
             .add_block_group(NATURAL_GROUND)
             .set_cube_single_texture(SILT_DAMP_TEXTURE)
             .set_display_name("Silt (damp)")
-            .set_simple_dropped_item(SILT_DRY.0, 1)
-            .add_modifier(|bt| {
-                // TODO tune these, TODO move these into the block builder
-                bt.client_info.physics_info = Some(PhysicsInfo::Fluid(FluidPhysicsInfo {
-                    horizontal_speed: 0.75,
-                    vertical_speed: -0.1,
-                    jump_speed: 0.2,
-                    sink_speed: -0.1,
-                    surface_thickness: 0.2,
-                    surf_horizontal_speed: 2.,
-                    surf_vertical_speed: -0.1,
-                    surf_jump_speed: 0.1,
-                    surf_sink_speed: -0.1,
-                }))
-            }),
+            .set_simple_dropped_item(SILT_DRY.0, 1), // .add_modifier(|bt| {
+                                                     //     // TODO tune these, TODO move these into the block builder
+                                                     //     // Disabled because it creates inescapable holes in the AI mapgen,
+                                                     //     // because a player can't jump out of the fluid.
+                                                     //     // bt.client_info.physics_info = Some(PhysicsInfo::Fluid(FluidPhysicsInfo {
+                                                     //     //     horizontal_speed: 0.75,
+                                                     //     //     vertical_speed: -0.1,
+                                                     //     //     jump_speed: 0.2,
+                                                     //     //     sink_speed: -0.1,
+                                                     //     //     surface_thickness: 0.2,
+                                                     //     //     surf_horizontal_speed: 2.,
+                                                     //     //     surf_vertical_speed: -0.1,
+                                                     //     //     surf_jump_speed: 0.1,
+                                                     //     //     surf_sink_speed: -0.1,
+                                                     //     // }))
+                                                     // }),
     )?;
     let _clay = game_builder.add_block(
         BlockBuilder::new(CLAY)
