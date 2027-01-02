@@ -1633,7 +1633,7 @@ impl NewSingleplayerPopupState {
             prospective_settings: DefaultGameSettings::default(),
             step: NewSingleplayerWizardStep::Initial,
             completion: ControlFlow::Continue(()),
-            name_error: None,
+            name_error: Some(NameError::Empty),
         }
     }
 
