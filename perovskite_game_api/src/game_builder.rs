@@ -34,7 +34,7 @@ use perovskite_core::{
         render::{TextureReference, TextureTransform},
     },
 };
-#[cfg(any(feature = "unstable_api", feature = "server"))]
+
 use perovskite_server::server::ServerArgs;
 use perovskite_server::{
     database::InMemGameDatabase,

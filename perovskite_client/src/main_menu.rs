@@ -596,6 +596,7 @@ impl MainMenuState {
                 .remove_temp::<SingleplayerEntry>(sp_double_clicked_row_id())
         });
 
+        let total_width = ui.available_width();
         self.singleplayer_table.show_ui(ui, |table| {
             table
                 .drag_to_scroll(false)
@@ -604,8 +605,8 @@ impl MainMenuState {
                 .cell_layout(Layout::left_to_right(Align::Center))
                 .auto_shrink([false, false])
                 .id_salt("singleplayer_table")
-                .column(Column::remainder())
-                .column(Column::initial(160.0))
+                .column(Column::exact(total_width - 240.0))
+                .column(Column::exact(240.0))
         });
 
         if let Some(double_click) = ui.memory_mut(|mem| {
@@ -616,12 +617,18 @@ impl MainMenuState {
         }
 
         if let Some(request) = request {
-            let new_settings = self.settings.rcu(|x| {
+            self.settings.rcu(|x| {
                 let mut new = (**x).clone();
                 let time = jiff::Timestamp::now();
                 if let Ok(request_path) = std::path::absolute(&request.path) {
+                    log::info!("Double-clicked world at path: {}", request_path.display());
                     for entry in new.singleplayer_worlds.iter_mut() {
                         if let Ok(entry_path) = std::path::absolute(&entry.path) {
+                            log::info!(
+                                "Comparing world path: {} {}",
+                                entry_path.display(),
+                                request_path.display()
+                            );
                             if entry_path == request_path {
                                 entry.last_played = Some(time);
                             }
@@ -630,6 +637,7 @@ impl MainMenuState {
                 }
                 new
             });
+            let new_settings = self.settings.load();
             if let Err(e) = new_settings.save_to_disk() {
                 log::error!("Failure saving settings: {}", e);
             }
@@ -1888,7 +1896,9 @@ impl NewSingleplayerPopupState {
                             ui.checkbox(field, "");
                         });
                         row.col(|ui| {
-                            ui.label(name);
+                            if ui.label(name).clicked() {
+                                *field = !*field;
+                            }
                         });
                         row.col(|ui| {
                             ui.label(desc);
@@ -2013,10 +2023,14 @@ impl ColumnOperations<SingleplayerEntry, SingleplayerCol, ()> for SingleplayerCo
         } else {
             RichText::new(text)
         };
-        let response = ui.add_sized(
-            ui.available_size(),
-            egui::Label::new(rt).selectable(false).sense(Sense::click()),
-        );
+        let response = ui
+            .with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add_sized(
+                    ui.available_size(),
+                    egui::Label::new(rt).selectable(false).sense(Sense::click()),
+                )
+            })
+            .inner;
 
         if response.clicked() {
             table.unselect_all();
