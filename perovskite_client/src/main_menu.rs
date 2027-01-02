@@ -1669,7 +1669,9 @@ impl NewSingleplayerPopupState {
 
     fn forward_button_text(&self) -> &'static str {
         match self.step {
-            NewSingleplayerWizardStep::Confirmation => "Finish",
+            NewSingleplayerWizardStep::Confirmation | NewSingleplayerWizardStep::Error(_) => {
+                "Finish"
+            }
             _ => "Next >",
         }
     }
