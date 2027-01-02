@@ -580,13 +580,14 @@ impl MainMenuState {
             }
             match &selected {
                 Some(selected) => {
-                    if ui.button("Open").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    if ui.button("Start Game").clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Enter))
                     {
                         request = Some(selected.clone());
                     }
                 }
                 None => {
-                    ui.add_enabled(false, egui::Button::new("Open"));
+                    ui.add_enabled(false, egui::Button::new("Start Game"));
                 }
             }
         });
@@ -1981,6 +1982,9 @@ impl ColumnOrdering<SingleplayerEntry> for SingleplayerCol {
     }
 }
 
+fn sp_double_clicked_first_click_id() -> egui::Id {
+    egui::Id::new("sp_double_clicked_first_click")
+}
 fn sp_double_clicked_row_id() -> egui::Id {
     egui::Id::new("sp_double_clicked_row")
 }
@@ -2019,7 +2023,7 @@ impl ColumnOperations<SingleplayerEntry, SingleplayerCol, ()> for SingleplayerCo
     ) -> egui::Response {
         let text = self.column_text(&row.row_data);
         let rt = if !row.selected_columns.is_empty() {
-            RichText::new(text).strong()
+            RichText::new(text).strong().underline()
         } else {
             RichText::new(text)
         };
@@ -2032,11 +2036,23 @@ impl ColumnOperations<SingleplayerEntry, SingleplayerCol, ()> for SingleplayerCo
             })
             .inner;
 
-        if response.clicked() {
+        let prev_click = if response.clicked() {
             table.unselect_all();
             table.mark_row_as_selected(row.id, None);
-        }
-        if response.double_clicked() {
+            // egui will deliver a double-click on two fast clicks to different rows.
+            // Work around this with our own check.
+            ui.memory_mut(|mem| {
+                let prev = mem
+                    .data
+                    .remove_temp::<i64>(sp_double_clicked_first_click_id());
+                mem.data
+                    .insert_temp(sp_double_clicked_first_click_id(), row.id);
+                prev
+            })
+        } else {
+            ui.memory_mut(|mem| mem.data.get_temp::<i64>(sp_double_clicked_first_click_id()))
+        };
+        if response.double_clicked() && prev_click.is_none_or(|x| x == row.id) {
             ui.memory_mut(|mem| {
                 mem.data
                     .insert_temp(sp_double_clicked_row_id(), row.row_data.clone())
